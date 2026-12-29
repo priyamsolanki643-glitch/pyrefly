@@ -2493,3 +2493,175 @@ from foo import C
 v = C().d  # E: Missing argument `extra` in function `foo.D.__get__`  # E: Expected a callable, got `int`
 "#,
 );
+
+testcase!(
+    test_final_descriptor_assignment,
+    r#"
+from typing import Any, Final
+
+class D:
+    def __get__(self, instance: object, owner: Any) -> int: ...
+
+class Data:
+    def __get__(self, instance: object, owner: Any) -> int: ...
+    def __set__(self, instance: object, value: int) -> None: ...
+    def __delete__(self, instance: object) -> None: ...
+
+class A:
+    fixed: Final = D()
+    fixed_data: Final = Data()
+    free = D()
+    free_data = Data()
+
+A.fixed = D()  # E: Cannot set field `fixed`
+A.fixed_data = Data()  # E: Cannot set field `fixed_data`
+A.free = D()
+del A.fixed  # E: Cannot delete field `fixed`
+del A.free
+
+A().fixed_data = 1  # E: Cannot set field `fixed_data`
+del A().fixed_data  # E: Cannot delete field `fixed_data`
+A().free_data = 1
+del A().free_data
+"#,
+);
+
+testcase!(
+    test_inherited_descriptor_annotation_types_initializer,
+    r#"
+from typing import Any, Generic, Self, TypeVar, assert_type, overload
+
+T = TypeVar("T")
+
+class D(Generic[T]):
+    @overload
+    def __get__(self, instance: None, owner: Any) -> Self: ...
+    @overload
+    def __get__(self, instance: object, owner: Any) -> T: ...
+    def __get__(self, instance: object, owner: Any) -> Any: ...
+
+class Base:
+    value: D[int] = D()
+    optional: D[int] | None = D()
+
+class Child(Base):
+    value = D()
+    optional = D()
+
+class Wrong(Base):
+    value = D[str]()  # E: `D[str]` is not assignable to attribute `value` with type `D[int]`
+
+assert_type(Child.value, D[int])
+assert_type(Child().value, int)
+assert_type(Child.optional, D[int] | None)
+assert_type(Child().optional, int | None)
+"#,
+);
+
+testcase!(
+    test_metaclass_descriptor_get_receives_class,
+    r#"
+from typing import ClassVar, Generic, TypeVar, assert_type
+
+M = TypeVar("M", bound="Model")
+
+class Manager(Generic[M]): ...
+
+class DefaultManager:
+    def __get__(self, instance: type[M], owner: type["ModelBase"]) -> Manager[M]: ...
+
+class ModelBase(type):
+    objects: ClassVar[DefaultManager]
+
+class Model(metaclass=ModelBase): ...
+
+class Article(Model): ...
+
+assert_type(Article.objects, Manager[Article])
+    "#,
+);
+
+testcase!(
+    test_metaclass_descriptor_set_receives_class,
+    r#"
+class Field:
+    def __get__(self, instance: type["Model"], owner: type["ModelBase"]) -> int: ...
+    def __set__(self, instance: type["Model"], value: int) -> None: ...
+
+class ModelBase(type):
+    field = Field()
+
+class Model(metaclass=ModelBase): ...
+
+Model.field = 1
+Model.field = "x"  # E: Argument `Literal['x']` is not assignable to parameter `value` with type `int` in function `Field.__set__`
+    "#,
+);
+
+testcase!(
+    test_metaclass_descriptor_receives_class_as_metaclass_instance,
+    r#"
+from typing import assert_type, overload
+
+class MetaField:
+    def __get__(self, instance: "Meta", owner: type["Meta"]) -> int: ...
+    def __set__(self, instance: "Meta", value: int) -> None: ...
+
+class Meta(type):
+    meta_field = MetaField()
+
+class Field:
+    @overload
+    def __get__(self, instance: None, owner: type["C"]) -> "Field": ...
+    @overload
+    def __get__(self, instance: "C", owner: type["C"]) -> int: ...
+    def __get__(self, instance: "C | None", owner: type["C"]) -> "Field | int": ...
+    def __set__(self, instance: "C", value: int) -> None: ...
+
+class C(metaclass=Meta):
+    field = Field()
+
+    @classmethod
+    def from_cls(cls) -> None:
+        assert_type(cls.meta_field, int)
+
+    def from_type_of_self(self) -> None:
+        assert_type(type(self).meta_field, int)
+
+def from_type_var[T: C](cls: type[T]) -> None:
+    assert_type(cls.meta_field, int)
+    cls.meta_field = 1
+
+assert_type(C.meta_field, int)
+C.meta_field = 1
+assert_type(C.field, Field)
+assert_type(C().field, int)
+C().field = 1
+    "#,
+);
+
+testcase!(
+    test_descriptor_on_generic_metaclass,
+    r#"
+from typing import Any, assert_type
+
+class Desc:
+    def __get__[O](self, obj: object, objtype: type[O]) -> O: ...
+class SetterDesc(Desc):
+    def __set__(self, obj: object, value: int) -> None: ...
+class Meta[T](type):
+    d = Desc()
+    s = SetterDesc()
+class C(metaclass=Meta[int]):
+    def f(self) -> None:
+        assert_type(type(self).d, Meta[int])
+class Bare(metaclass=Meta): ...
+assert_type(C.d, Meta[int])
+assert_type(C.s, Meta[int])
+assert_type(Bare.d, Meta[Any])
+def f[T: C](cls: type[T]) -> None:
+    assert_type(cls.d, Meta[int])
+C.s = ""  # E: `Literal['']` is not assignable to parameter `value` with type `int`
+C.d = 1  # E: Attribute `d` of class `Meta` is a read-only descriptor
+"#,
+);

@@ -82,6 +82,7 @@ use crate::shaped_array::AxisReductionPolicy;
 use crate::shaped_array::IntTuple;
 use crate::shaped_array::IntTupleView;
 use crate::shaped_array::reduce_axis_shape;
+use crate::tparam_scope::TParamScope;
 use crate::tuple::Tuple;
 use crate::type_ord::TypeOrd;
 use crate::type_ord::TypeOrdCtx;
@@ -6532,6 +6533,14 @@ impl TypeLevelDslCall {
         }
     }
 
+    pub fn same_function(&self, other: &Self) -> bool {
+        self.function == other.function
+    }
+
+    pub fn args(&self) -> &[Type] {
+        &self.args
+    }
+
     pub(crate) fn function_name(&self) -> &str {
         match &self.function {
             TypeLevelDslFunction::IndexShape => "index_shape",
@@ -6567,14 +6576,14 @@ impl TypeLevelDslCall {
     /// Recurses through the call while respecting the binder introduced by a map's lambda.
     pub(crate) fn subst_parts_mut(
         &mut self,
-        shadowed: &mut Vec<Quantified>,
-        f: &mut dyn FnMut(&mut Type, &mut Vec<Quantified>),
+        scope: &TParamScope,
+        f: &mut dyn FnMut(&mut Type, &TParamScope),
     ) {
         for arg in &mut self.args {
-            f(arg, shadowed);
+            f(arg, scope);
         }
         if let TypeLevelDslFunction::MapIntTuples(map) = &mut self.function {
-            map.subst_parts_mut(shadowed, f);
+            map.subst_parts_mut(scope, f);
         }
     }
 

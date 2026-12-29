@@ -5,8 +5,6 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use dupe::Dupe;
-use num_traits::ToPrimitive;
 use pyrefly_config::error_kind::ErrorKind;
 use pyrefly_graph::index::Idx;
 use pyrefly_python::ast::Ast;
@@ -18,8 +16,8 @@ use pyrefly_types::facet::FacetChain;
 use pyrefly_types::facet::FacetKind;
 use pyrefly_types::facet::UnresolvedFacetChain;
 use pyrefly_types::facet::UnresolvedFacetKind;
-use pyrefly_types::function::FunctionKind;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::known_function::KnownFunction;
 use pyrefly_types::lit_int::LitInt;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::simplify::intersect;
@@ -38,6 +36,7 @@ use pyrefly_util::prelude::SliceExt;
 use pyrefly_util::visit::Visit;
 use ruff_python_ast::Arguments;
 use ruff_python_ast::AtomicNodeIndex;
+use ruff_python_ast::CmpOp;
 use ruff_python_ast::Expr;
 use ruff_python_ast::ExprBinOp;
 use ruff_python_ast::ExprNumberLiteral;
@@ -158,20 +157,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Return the most specific disjoint base for a type per PEP 800.
     ///
-    /// `Self` inherits the representative of its class, since every value it can
-    /// denote is an instance of that class. Falls back to `object` for anything
-    /// not explicitly disjoint.
+    /// A type variable, such as `Self`, inherits the representative of the class that bounds it,
+    /// since every value it can denote is an instance of that class. Falls back to `object` for
+    /// anything not explicitly disjoint.
     fn disjoint_base(&self, t: &Type) -> Class {
         match t {
-            Type::ClassType(cls) | Type::SelfType(cls) => {
-                let class = cls.class_object();
-                self.get_disjoint_base_for_class(class)
-                    .representative()
-                    .copied()
-                    .unwrap_or_else(|| self.stdlib.object().class_object().dupe())
-            }
             Type::Tuple(_) => *self.stdlib.tuple_object(),
-            _ => *self.stdlib.object().class_object(),
+            _ => t
+                .general_class_type(self)
+                .and_then(|cls| {
+                    self.get_disjoint_base_for_class(cls.class_object())
+                        .representative()
+                        .copied()
+                })
+                .unwrap_or_else(|| *self.stdlib.object().class_object()),
         }
     }
 
@@ -181,7 +180,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else if Self::enum_instance(right, left).is_some() {
             left.clone()
         } else if self.is_subset_eq(right, left) {
-            if left.is_toplevel_callable()
+            if let (Type::ClassType(left_cls), Type::ClassType(right_cls)) = (left, right)
+                && left_cls.class_object() != right_cls.class_object()
+                && self
+                    .get_metadata_for_class(left_cls.class_object())
+                    .is_final()
+            {
+                // A final class has no subclasses, so `right` is assignable only through an
+                // `Any` base, as `int` is to `NotImplementedType`.
+                left.clone()
+            } else if left.is_toplevel_callable()
                 && right.is_toplevel_callable()
                 && self.is_subset_eq(left, right)
             {
@@ -243,25 +251,28 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // The only inhabited intersections of literals are things like
             // `Literal[0] & Literal[0]` or `Literal[0] & int` that would have already been
             // intercepted by the is_subset_eq checks above. type(None) cannot be subclassed.
-            self.heap.mk_never()
-        } else {
-            let fallback = match fallback {
-                IntersectFallback::Never => return self.heap.mk_never(),
-                IntersectFallback::Right if right.is_never() => return right.clone(),
-                IntersectFallback::Right => right,
+            // But a type variable can be solved to a type that has the value, if its bound does.
+            let (scalar, other) = if left.is_scalar() {
+                (left, right)
+            } else {
+                (right, left)
             };
+            match other.as_quantified() {
+                Some((q, _)) if q.is_type_var() => {
+                    self.narrow_members(other, |member| self.intersect(member, scalar))
+                }
+                _ => self.heap.mk_never(),
+            }
+        } else {
             let cannot_subclass = |t: &Type| matches!(t, Type::ClassType(cls) if !self.is_subclassable(cls.class_object()));
             let is_empty = match (left, right) {
                 (Type::Quantified(q), other) | (other, Type::Quantified(q)) if q.is_type_var() => {
                     // Every value of a type variable is a value of its bound or of one of its
-                    // constraints.
-                    self.intersect_with_fallback(
-                        &q.upper_bound(self, self.heap),
-                        other,
-                        IntersectFallback::Right,
-                    )
-                    .is_never()
+                    // constraints, so it is as related to the other type as those are.
+                    self.intersect_with_fallback(&q.upper_bound(self, self.heap), other, fallback)
+                        .is_never()
                 }
+                _ if right.is_never() || matches!(fallback, IntersectFallback::Never) => true,
                 (Type::ClassType(_) | Type::HasAttr(_), Type::ClassType(_) | Type::HasAttr(_))
                     if cannot_subclass(left) || cannot_subclass(right) =>
                 {
@@ -285,7 +296,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             } else {
                 intersect(
                     vec![left.clone(), right.clone()],
-                    fallback.clone(),
+                    right.clone(),
                     self,
                     self.heap,
                 )
@@ -425,10 +436,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// Refine corresponding gradual slots without combining distinct static type arguments.
     fn refine_gradual_intersection(&self, left: &Type, right: &Type) -> Option<Type> {
-        if left == right || right.is_any() {
+        // A shapeless tensor shape is gradual in the same way as `Any`.
+        let is_gradual =
+            |t: &Type| t.is_any() || matches!(t, Type::IntTuple(shape) if shape.is_shapeless());
+        if left == right || is_gradual(right) {
             return Some(left.clone());
         }
-        if left.is_any() {
+        if is_gradual(left) {
             return Some(right.clone());
         }
         match (left, right) {
@@ -464,6 +478,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.heap
                     .mk_type_of(self.refine_gradual_intersection(left, right)?),
             ),
+            // A class object stays itself when compared with `type[Any]`, which a bare `type`
+            // also means.
+            (Type::ClassDef(_), Type::Type(right)) if right.is_any() => Some(left.clone()),
+            (Type::ClassDef(_) | Type::Type(_), Type::ClassType(right))
+                if right == self.stdlib.builtins_type() =>
+            {
+                Some(left.clone())
+            }
             _ => None,
         }
     }
@@ -612,12 +634,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .clone(),
                 ),
             ),
-            Type::Literal(lit) => Some(
-                self.heap
-                    .mk_class_type(lit.value.general_class_type(self.stdlib).clone()),
-            ),
-            Type::LiteralString(_) => Some(self.heap.mk_class_type(self.stdlib.str().clone())),
-            Type::None => Some(self.heap.mk_class_type(self.stdlib.none_type().clone())),
+            Type::Literal(_) | Type::LiteralString(_) | Type::None => ty
+                .general_class_type(self)
+                .map(|cls| self.heap.mk_class_type(cls.into_owned())),
             Type::Tuple(_) => Some(
                 self.heap
                     .mk_class_type(self.stdlib.tuple(self.heap.mk_any_implicit())),
@@ -652,8 +671,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         match ty {
             Type::Any(_) => true,
             Type::Intersect(intersection) => intersection.0.iter().any(Type::is_any),
-            Type::ClassType(cls) | Type::SelfType(cls) => self.extends_any(cls.class_object()),
-            _ => false,
+            _ => ty
+                .general_class_type(self)
+                .is_some_and(|cls| self.extends_any(cls.class_object())),
         }
     }
 
@@ -670,6 +690,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // narrows the else branch to str instead of leaving it as T.
             if let Type::Quantified(q) = left {
                 let concrete = q.upper_bound(self, self.heap);
+                let mut bounds = concrete.clone().into_unions().into_iter();
+                if !bounds.any(|bound| self.is_toplevel_gradual(&bound))
+                    && self.is_subset_eq(left, right)
+                {
+                    return self.heap.mk_never();
+                }
                 let subtraction = self.subtract(&concrete, right);
                 return self.intersect_with_fallback(left, &subtraction, IntersectFallback::Right);
             }
@@ -710,9 +736,41 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
+    /// Narrow each union member of `ty` with `narrow_member`.
+    ///
+    /// A type variable is narrowed through its bound: each member of the narrowed bound is
+    /// intersected with the type variable, so that the narrowed type remains assignable to it.
+    fn narrow_members(&self, ty: &Type, narrow_member: impl Fn(&Type) -> Type) -> Type {
+        self.distribute_over_union(ty, |t| match t.as_quantified() {
+            Some((q, current_narrow)) if q.is_type_var() => {
+                let bound = current_narrow
+                    .cloned()
+                    .unwrap_or_else(|| q.upper_bound(self, self.heap));
+                let narrowed = self.distribute_over_union(&bound, &narrow_member);
+                if narrowed == bound {
+                    t.clone()
+                } else {
+                    let q_ty = q.clone().to_type(self.heap);
+                    self.distribute_over_union(&narrowed, |n| {
+                        intersect(vec![q_ty.clone(), n.clone()], n.clone(), self, self.heap)
+                    })
+                }
+            }
+            _ => narrow_member(t),
+        })
+    }
+
     /// Narrow a type by removing values identity-equal to `right` (`is not` semantics).
     fn narrow_is_not(&self, ty: &Type, right: &Type) -> Type {
-        self.distribute_over_union(ty, |t| match (t, right) {
+        // An instance of an enum with one member is that member, which union simplification
+        // produces from the member's literal.
+        if let Type::ClassType(cls) = right
+            && self.get_expandable_enum_member_count(cls.class_object()) == Some(1)
+            && let Some(member) = self.get_enum_members(cls.class_object()).into_iter().next()
+        {
+            return self.narrow_is_not(ty, &member.to_implicit_type());
+        }
+        self.narrow_members(ty, |t| match (t, right) {
             (_, right) if Self::is_identity_literal(right) && Self::literal_equal(t, right) => {
                 self.heap.mk_never()
             }
@@ -743,10 +801,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if args.args.len() > 1 {
             let second_arg = &args.args[1];
             let op = match func_ty.callee_kind(self) {
-                Some(CalleeKind::Function(FunctionKind::IsInstance)) => Some(
+                Some(CalleeKind::Function(kind)) if kind.is(KnownFunction::IsInstance) => Some(
                     AtomicNarrowOp::IsInstance(second_arg.clone(), NarrowSource::Call),
                 ),
-                Some(CalleeKind::Function(FunctionKind::IsSubclass)) => {
+                Some(CalleeKind::Function(kind)) if kind.is(KnownFunction::IsSubclass) => {
                     Some(AtomicNarrowOp::IsSubclass(second_arg.clone()))
                 }
                 _ => None,
@@ -755,8 +813,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 return op;
             }
         }
-        let is_builtin_callable =
-            func_ty.callee_kind(self) == Some(CalleeKind::Function(FunctionKind::Callable));
+        let is_builtin_callable = matches!(
+            func_ty.callee_kind(self),
+            Some(CalleeKind::Function(kind)) if kind.is(KnownFunction::Callable)
+        );
         let CallTargetLookup::Ok(call_target) = self.as_call_target(func_ty) else {
             return None;
         };
@@ -889,7 +949,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     Type::Tuple(tuple) => {
                         elements.push(self.tuple_membership_type(&tuple, range, errors)?)
                     }
-                    Type::TypeVarTuple(_) | Type::Quantified(_) | Type::Unpack(..) => return None,
+                    Type::TypeVar(_) | Type::Quantified(_) | Type::Unpack(..) => return None,
                     _ => elements.push(middle),
                 }
                 elements.extend_from_slice(suffix);
@@ -1040,10 +1100,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         ) {
             return false;
         }
-        let left = match left {
-            Type::ClassType(cls) | Type::SelfType(cls) => cls,
-            Type::Literal(lit) => lit.value.general_class_type(self.stdlib),
-            _ => return false,
+        let Some(left) = left.general_class_type(self) else {
+            return false;
         };
         !self.extends_any(left.class_object())
             && !self.has_superclass(left.class_object(), right.class_object())
@@ -1231,14 +1289,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return narrowed;
         }
         self.distribute_over_union(&narrowed, |t| {
-            let member = match t {
-                Type::ClassType(c) => Some(c.class_object()),
-                Type::Literal(lit) => {
-                    Some(lit.value.general_class_type(self.stdlib).class_object())
-                }
-                _ => None,
-            };
-            match member {
+            let member = t.general_class_type(self);
+            match member.as_ref().map(|cls| cls.class_object()) {
                 // The runtime class of a `NewType` value is the underlying class, so we can't
                 // rule it out by its declared subclass relationship.
                 Some(member)
@@ -1310,11 +1362,20 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
                 _ => {
                     let t = me.expr_infer(e, errors);
-                    if let Type::Type(f) = &t
-                        && let Type::ClassType(cls) = &**f
+                    if let Type::Type(instance) = &t
+                        && matches!(
+                            &**instance,
+                            Type::ClassType(_)
+                                | Type::SelfType(_)
+                                | Type::Quantified(_)
+                                | Type::Intersect(_)
+                        )
                     {
-                        // If `type[C]` may be a subclass of `C`, negative narrowing is unsafe.
-                        let allows_negative_narrow = !me.is_subclassable(cls.class_object());
+                        // If `type[C]` may be a subclass of `C`, negative narrowing is unsafe. The
+                        // same goes for `type[T]`, because `T` can stand for a base class.
+                        let allows_negative_narrow = instance
+                            .general_class_type(me)
+                            .is_some_and(|cls| !me.is_subclassable(cls.class_object()));
                         res.push((t, allows_negative_narrow));
                     } else {
                         for t in me.as_class_info(t) {
@@ -1379,7 +1440,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let mut nonquantifieds = Vec::new();
                 self.map_over_union(left, |left| {
                     if let Type::Quantified(q) = left {
-                        quantifieds.push((**q).clone());
+                        quantifieds.push(q.clone());
                     } else {
                         nonquantifieds.push(left.clone());
                     }
@@ -1550,13 +1611,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
-    /// Unlike `is_dict_like`, this treats unions member-wise.
+    /// Unlike `is_dict_like`, this treats unions member-wise, including a union that is the upper
+    /// bound of a type variable.
     fn has_dict_like_member(&self, ty: &Type) -> bool {
         match ty {
             Type::Union(union) => union
                 .members
                 .iter()
                 .any(|member| self.has_dict_like_member(member)),
+            Type::Quantified(q) if q.is_type_var() => {
+                self.has_dict_like_member(&q.upper_bound(self, self.heap))
+            }
             _ => self.is_dict_like(ty),
         }
     }
@@ -1867,7 +1932,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     ty.clone()
                 }
             }
-            AtomicNarrowOp::LenEq(v) => {
+            AtomicNarrowOp::Len(op, v) => {
                 let right = self.expr_infer(v, errors);
                 let Type::Literal(f) = &right else {
                     return ty.clone();
@@ -1875,99 +1940,42 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let Lit::Int(lit) = &f.value else {
                     return ty.clone();
                 };
-                let Some(len) = lit.as_i64().and_then(|i| i.to_usize()) else {
+                let Some(len) = lit.as_i64() else {
                     return ty.clone();
                 };
-                self.distribute_over_union(ty, |ty| match ty {
-                    Type::ClassType(class)
-                        if let Some(Tuple::Concrete(elts)) = self.as_tuple(class)
-                            && elts.len() != len =>
-                    {
-                        self.heap.mk_never()
-                    }
-                    Type::Tuple(tuple) => self.tuple_len_eq(tuple, len, range, errors),
-                    _ => ty.clone(),
-                })
-            }
-            AtomicNarrowOp::LenNotEq(v) => {
-                let right = self.expr_infer(v, errors);
-                let Type::Literal(f) = &right else {
-                    return ty.clone();
+                // `len(x) <= n` is `len(x) < n + 1`, and `len(x) >= n` is `len(x) > n - 1`.
+                let (op, len) = match op {
+                    CmpOp::LtE => (CmpOp::Lt, len.saturating_add(1)),
+                    CmpOp::GtE => (CmpOp::Gt, len.saturating_sub(1)),
+                    op => (*op, len),
                 };
-                let Lit::Int(lit) = &f.value else {
-                    return ty.clone();
-                };
-                let Some(len) = lit.as_i64().and_then(|i| i.to_usize()) else {
-                    return ty.clone();
-                };
-                self.distribute_over_union(ty, |ty| match ty {
-                    Type::ClassType(class)
-                        if let Some(Tuple::Concrete(elts)) = self.as_tuple(class)
-                            && elts.len() == len =>
-                    {
-                        self.heap.mk_never()
-                    }
-                    Type::Tuple(tuple) => self.tuple_len_not_eq(tuple, len, range, errors),
-                    _ => ty.clone(),
-                })
-            }
-            AtomicNarrowOp::LenGt(v) => {
-                let right = self.expr_infer(v, errors);
-                let Type::Literal(f) = &right else {
-                    return ty.clone();
-                };
-                let Lit::Int(lit) = &f.value else {
-                    return ty.clone();
-                };
-                let Some(len) = lit.as_i64().and_then(|i| i.to_usize()) else {
-                    return ty.clone();
-                };
-                self.narrow_length_greater(ty, len)
-            }
-            AtomicNarrowOp::LenGte(v) => {
-                let right = self.expr_infer(v, errors);
-                let Type::Literal(f) = &right else {
-                    return ty.clone();
-                };
-                let Lit::Int(lit) = &f.value else {
-                    return ty.clone();
-                };
-                let Some(len) = lit.as_i64().and_then(|i| i.to_usize()) else {
-                    return ty.clone();
-                };
-                if len == 0 {
-                    return ty.clone();
+                match (op, usize::try_from(len)) {
+                    (CmpOp::Eq, Err(_)) | (CmpOp::Lt, Err(_) | Ok(0)) => self.heap.mk_never(),
+                    (CmpOp::NotEq | CmpOp::Gt, Err(_)) => ty.clone(),
+                    (CmpOp::Eq, Ok(len)) => self.distribute_over_union(ty, |ty| match ty {
+                        Type::ClassType(class)
+                            if let Some(Tuple::Concrete(elts)) = self.as_tuple(class)
+                                && elts.len() != len =>
+                        {
+                            self.heap.mk_never()
+                        }
+                        Type::Tuple(tuple) => self.tuple_len_eq(tuple, len, range, errors),
+                        _ => ty.clone(),
+                    }),
+                    (CmpOp::NotEq, Ok(len)) => self.distribute_over_union(ty, |ty| match ty {
+                        Type::ClassType(class)
+                            if let Some(Tuple::Concrete(elts)) = self.as_tuple(class)
+                                && elts.len() == len =>
+                        {
+                            self.heap.mk_never()
+                        }
+                        Type::Tuple(tuple) => self.tuple_len_not_eq(tuple, len, range, errors),
+                        _ => ty.clone(),
+                    }),
+                    (CmpOp::Gt, Ok(len)) => self.narrow_length_greater(ty, len),
+                    (CmpOp::Lt, Ok(len)) => self.narrow_length_less_than(ty, len),
+                    _ => unreachable!("the binder builds `Len` only from `==`, `!=` and orderings"),
                 }
-                self.narrow_length_greater(ty, len - 1)
-            }
-            AtomicNarrowOp::LenLt(v) => {
-                let right = self.expr_infer(v, errors);
-                let Type::Literal(f) = &right else {
-                    return ty.clone();
-                };
-                let Lit::Int(lit) = &f.value else {
-                    return ty.clone();
-                };
-                let Some(len) = lit.as_i64().and_then(|i| i.to_usize()) else {
-                    return self.heap.mk_never();
-                };
-                if len == 0 {
-                    return self.heap.mk_never();
-                }
-                self.narrow_length_less_than(ty, len)
-            }
-            AtomicNarrowOp::LenLte(v) => {
-                let right = self.expr_infer(v, errors);
-                let Type::Literal(f) = &right else {
-                    return ty.clone();
-                };
-                let Lit::Int(lit) = &f.value else {
-                    return ty.clone();
-                };
-                let Some(len) = lit.as_i64().and_then(|i| i.to_usize()) else {
-                    return ty.clone();
-                };
-                self.narrow_length_less_than(ty, len + 1)
             }
             AtomicNarrowOp::AnyElementIsNone => ty.clone(),
             AtomicNarrowOp::NoElementIsNone => self.narrow_tuple_elements_not_none(ty),
@@ -2066,7 +2074,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     let Some(literal_types) = self.literal_membership_types(&exprs, errors) else {
                         return ty.clone();
                     };
-                    return self.distribute_over_union(ty, |t| {
+                    return self.narrow_members(ty, |t| {
                         let mut result = t.clone();
                         for right in &literal_types {
                             match (t, right) {
@@ -2110,7 +2118,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .iter()
                         .map(|name| Lit::Str(name.as_str().into()).to_implicit_type())
                         .collect();
-                    return self.distribute_over_union(ty, |t| {
+                    return self.narrow_members(ty, |t| {
                         for key_type in &key_types {
                             if Self::literal_equal(t, key_type) {
                                 return self.heap.mk_never();
@@ -2152,7 +2160,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         right.clone(),
                         contains_subscript,
                         v.range(),
-                        &FunctionKind::IsInstance,
+                        None,
                         errors,
                         ErrorKind::InvalidPattern,
                     );
@@ -2172,14 +2180,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             }
             AtomicNarrowOp::IsNotSubclass(v) => self.narrow_is_not_subclass(ty, v, errors),
             // `hasattr` and `getattr` are handled in `narrow`
-            AtomicNarrowOp::Gt(_)
-            | AtomicNarrowOp::Gte(_)
-            | AtomicNarrowOp::Lt(_)
-            | AtomicNarrowOp::Lte(_)
-            | AtomicNarrowOp::NotGt(_)
-            | AtomicNarrowOp::NotGte(_)
-            | AtomicNarrowOp::NotLt(_)
-            | AtomicNarrowOp::NotLte(_) => ty.clone(),
+            AtomicNarrowOp::Compare(..) | AtomicNarrowOp::NotCompare(..) => ty.clone(),
             AtomicNarrowOp::HasAttr(_) => ty.clone(),
             AtomicNarrowOp::NotHasAttr(_) => ty.clone(),
             AtomicNarrowOp::HasKey(_) => ty.clone(),
@@ -2218,26 +2219,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
                     t.clone()
                 };
-                self.distribute_over_union(ty, |t| match t.as_quantified() {
-                    Some((q, current_narrow)) if q.is_type_var() => {
-                        // Narrow the TypeVar's concrete bound and intersect each resulting
-                        // union member back with the TypeVar so the narrowed type remains
-                        // assignable to `T`.
-                        let bound = current_narrow
-                            .cloned()
-                            .unwrap_or_else(|| q.upper_bound(self, self.heap));
-                        let narrowed = self.distribute_over_union(&bound, &narrow_member);
-                        if narrowed == bound {
-                            t.clone()
-                        } else {
-                            let q_ty = q.clone().to_type(self.heap);
-                            self.distribute_over_union(&narrowed, |n| {
-                                intersect(vec![q_ty.clone(), n.clone()], n.clone(), self, self.heap)
-                            })
-                        }
-                    }
-                    _ => narrow_member(t),
-                })
+                self.narrow_members(ty, narrow_member)
             }
             AtomicNarrowOp::PolarsColumnMutation(kind) => {
                 polars_degrade_for_mutation(ty, kind, |callee| {
@@ -2259,7 +2241,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             AtomicNarrowOp::NotEq(v) => {
                 let right = self.expr_infer(v, errors);
                 if Self::is_literal(&right) {
-                    self.distribute_over_union(ty, |t| match (t, &right) {
+                    self.narrow_members(ty, |t| match (t, &right) {
                         (_, _) if Self::literal_equal(t, &right) => self.heap.mk_never(),
                         (Type::ClassType(cls), Type::Literal(lit))
                             if cls.is(KnownClass::Bool)
@@ -2334,6 +2316,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         })
     }
 
+    /// The type at `facet_chain` of a value. `range` is the condition or the join that needs the
+    /// type, not an expression for the value at the facets, so the lookups record no traces.
     pub(crate) fn get_facet_chain_type(
         &self,
         base: &TypeInfo,
@@ -2344,13 +2328,15 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // separately for type checking, and there might be error context then we don't have here.
         let ignore_errors = self.error_swallower();
         let (first_facet, remaining_facets) = facet_chain.facets().clone().split_off_first();
-        self.narrowable_for_facet_chain(
-            base,
-            &first_facet,
-            &remaining_facets,
-            range,
-            &ignore_errors,
-        )
+        self.without_tracing(|| {
+            self.narrowable_for_facet_chain(
+                base,
+                &first_facet,
+                &remaining_facets,
+                range,
+                &ignore_errors,
+            )
+        })
     }
 
     fn narrowable_for_facet_chain(
@@ -2362,37 +2348,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) -> Type {
         match first_facet {
-            FacetKind::Attribute(first_attr_name) => {
-                // Use a synthesized fake range for the attribute lookup itself to avoid
-                // overwriting typing traces (e.g. property getters, overload callees) keyed
-                // on the real `range`, which typically points at unrelated code such as the
-                // RHS of an equality narrow. The real `range` is still threaded through to
-                // recursive facet-chain narrowing so that errors there remain locatable.
-                let fake_range = TextRange::default();
-                match remaining_facets.split_first() {
-                    None => match base.type_at_facet(first_facet) {
-                        Some(ty) => self.force_for_narrowing(ty, range, errors),
-                        None => {
-                            self.narrowable_for_attr(base.ty(), first_attr_name, fake_range, errors)
-                        }
-                    },
-                    Some((next_name, remaining_facets)) => {
-                        let base = self.attr_infer(base, first_attr_name, fake_range, errors, None);
-                        self.narrowable_for_facet_chain(
-                            &base,
-                            next_name,
-                            remaining_facets,
-                            range,
-                            errors,
-                        )
-                    }
+            FacetKind::Attribute(first_attr_name) => match remaining_facets.split_first() {
+                None => match base.type_at_facet(first_facet) {
+                    Some(ty) => self.force_for_narrowing(ty, range, errors),
+                    None => self.narrowable_for_attr(base.ty(), first_attr_name, range, errors),
+                },
+                Some((next_name, remaining_facets)) => {
+                    let base = self.attr_infer(base, first_attr_name, range, errors, None);
+                    self.narrowable_for_facet_chain(
+                        &base,
+                        next_name,
+                        remaining_facets,
+                        range,
+                        errors,
+                    )
                 }
-            }
+            },
             FacetKind::Index(idx) => {
                 // We synthesize a slice expression for the subscript here.
                 // For negative indices, we must produce `UnaryOp(USub, NumberLiteral(abs))`
                 // to match what the parser generates for e.g. `xs[-1]`.
-                // Use a synthesized fake range to avoid overwriting typing traces.
                 let synthesized_slice = synthesize_int_slice(*idx);
                 match remaining_facets.split_first() {
                     None => match base.type_at_facet(first_facet) {
@@ -2423,8 +2398,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 }
             }
             FacetKind::Key(key) => {
-                // We synthesize a slice expression for the subscript here
-                // Use a synthesized fake range to avoid overwriting typing traces
+                // We synthesize a slice expression for the subscript here.
                 let synthesized_slice = Ast::str_expr(key, TextRange::empty(TextSize::from(0)));
                 match remaining_facets.split_first() {
                     None => match base.type_at_facet(first_facet) {
@@ -3175,8 +3149,7 @@ fn classify_match_case_op(op: &NarrowOp) -> (bool, bool) {
             _,
             AtomicNarrowOp::IsSequence
             | AtomicNarrowOp::IsMapping
-            | AtomicNarrowOp::LenEq(_)
-            | AtomicNarrowOp::LenGte(_)
+            | AtomicNarrowOp::Len(CmpOp::Eq | CmpOp::GtE, _)
             // The gate never narrows positively, so an enclosing
             // `IsInstance` has to supply the trigger.
             | AtomicNarrowOp::ClassCoverageGate(_),

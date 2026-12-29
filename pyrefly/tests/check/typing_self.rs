@@ -611,6 +611,25 @@ class C:
 );
 
 testcase!(
+    test_type_self_constructor_call_infers_element_type,
+    r#"
+from typing import Self, assert_type
+class C:
+    @classmethod
+    def from_cls(cls) -> list[Self]:
+        xs = []
+        xs.append(cls())
+        assert_type(xs, list[Self])
+        return xs
+    def from_self(self) -> list[Self]:
+        xs = []
+        xs.append(type(self)())
+        assert_type(xs, list[Self])
+        return xs
+"#,
+);
+
+testcase!(
     test_self_in_enum_classmethod,
     r#"
 from typing import Self
@@ -1068,4 +1087,47 @@ class NotImpl:
     def update(self: Proto) -> None:  # No error, but NotImpl does not satisfy Proto
         pass
     "#,
+);
+
+// `cls` can be a subclass of what `Self` or `T` stands for. The calls with `SubA` are valid, and `x` is
+// not an instance of `SubA` in them.
+testcase!(
+    test_not_instance_of_class_of_type_var,
+    r#"
+from typing import Self, assert_type, final
+
+class A:
+    @classmethod
+    def by_class(cls, x: Self | int) -> None:
+        if not isinstance(x, cls):
+            assert_type(x, Self | int)
+        if not isinstance(x, (cls, int)):
+            assert_type(x, Self)
+        if not isinstance(x, A):
+            assert_type(x, int)
+    def by_instance(self, x: Self | int, y: type[Self] | type[int]) -> None:
+        if not isinstance(x, type(self)):
+            assert_type(x, Self | int)
+        if not isinstance(x, self.__class__):
+            assert_type(x, Self | int)
+        if not issubclass(y, type(self)):
+            assert_type(y, type[Self] | type[int])
+
+class SubA(A): ...
+def call(cls: type[A]) -> None:
+    cls.by_class(A())
+call(SubA)
+
+def function[T: A](cls: type[T], x: T | int) -> None:
+    if not isinstance(x, cls):
+        assert_type(x, T | int)
+function(SubA, A())
+
+@final
+class Final:
+    @classmethod
+    def by_class(cls, x: Self | int) -> None:
+        if not isinstance(x, cls):
+            assert_type(x, int)
+"#,
 );

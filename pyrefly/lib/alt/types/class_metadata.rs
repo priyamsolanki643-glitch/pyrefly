@@ -39,9 +39,10 @@ use starlark_map::small_set::SmallSet;
 use vec1::Vec1;
 
 use crate::alt::class::class_field::ClassField;
+use crate::alt::types::pydantic::PydanticMetadata;
 use crate::alt::types::pydantic::PydanticModelKind;
-use crate::alt::types::pydantic::PydanticValidationFlags;
-use crate::binding::pydantic::PydanticAliasGenerator;
+use crate::binding::django::DjangoManagerMeta;
+use crate::binding::pydantic::PydanticConfigDict;
 use crate::error::collector::ErrorCollector;
 
 /// Deprecation derived only from class decorators, independently of bases and fields.
@@ -129,8 +130,6 @@ pub(crate) struct ClassMetadata {
     /// a `dataclass_transform` metaclass. The typing spec considers such a class neither frozen
     /// nor non-frozen.
     is_dataclass_transform_root: bool,
-    pydantic_model_kind: Option<PydanticModelKind>,
-    is_attrs_class: bool,
     django_model_metadata: Option<DjangoModelMetadata>,
     django_rest_framework_serializer_kind: Option<DjangoRestFrameworkSerializerKind>,
     is_marshmallow_schema: bool,
@@ -217,8 +216,6 @@ static RECURSIVE_CLASS_METADATA: ClassMetadata = ClassMetadata {
     total_ordering_metadata: None,
     dataclass_transform_metadata: None,
     is_dataclass_transform_root: false,
-    pydantic_model_kind: None,
-    is_attrs_class: false,
     django_model_metadata: None,
     is_marshmallow_schema: false,
     is_factory_boy_factory: false,
@@ -249,8 +246,6 @@ impl ClassMetadata {
         total_ordering_metadata: Option<TotalOrderingMetadata>,
         dataclass_transform_metadata: Option<DataclassTransformMetadata>,
         is_dataclass_transform_root: bool,
-        pydantic_model_kind: Option<PydanticModelKind>,
-        is_attrs_class: bool,
         django_model_metadata: Option<DjangoModelMetadata>,
         django_rest_framework_serializer_kind: Option<DjangoRestFrameworkSerializerKind>,
         is_marshmallow_schema: bool,
@@ -279,8 +274,6 @@ impl ClassMetadata {
             total_ordering_metadata,
             dataclass_transform_metadata,
             is_dataclass_transform_root,
-            pydantic_model_kind,
-            is_attrs_class,
             django_model_metadata,
             django_rest_framework_serializer_kind,
             is_marshmallow_schema,
@@ -318,11 +311,6 @@ impl ClassMetadata {
         self.typed_dict_metadata.is_some()
     }
 
-    /// Returns true if this class is a pydantic model (BaseModel, RootModel, or BaseSettings).
-    pub(crate) fn is_pydantic_model(&self) -> bool {
-        self.pydantic_model_kind.is_some()
-    }
-
     pub(crate) fn is_django_model(&self) -> bool {
         self.django_model_metadata.is_some()
     }
@@ -344,17 +332,18 @@ impl ClassMetadata {
             == Some(DjangoRestFrameworkSerializerKind::ModelSerializer)
     }
 
+    /// Whether the class belongs to a framework that uses a nested `Meta` class for configuration.
+    /// Child classes define their own `Meta` without inheriting from the parent's `Meta`.
+    pub(crate) fn uses_nested_meta_config(&self) -> bool {
+        self.is_django_model()
+            || self.is_marshmallow_schema
+            || self.is_factory_boy_factory
+            || self.is_django_rest_framework_model_serializer()
+    }
+
     /// Whether this class is a metaclass (i.e., a subclass of `type`).
     pub(crate) fn is_metaclass(&self) -> bool {
         self.is_metaclass
-    }
-
-    pub(crate) fn is_attrs_class(&self) -> bool {
-        self.is_attrs_class
-    }
-
-    pub(crate) fn pydantic_model_kind(&self) -> Option<PydanticModelKind> {
-        self.pydantic_model_kind.clone()
     }
 
     pub(crate) fn is_final(&self) -> bool {
@@ -642,33 +631,12 @@ pub(crate) struct NamedTupleMetadata {
     pub(crate) directly_extends_named_tuple: bool,
 }
 
-/// Defaults for per-field flags that control `__init__` parameter names.
-/// Pydantic validation options retain `None` so subclasses can distinguish defaults from
-/// inherited configuration.
-#[derive(Clone, Debug, TypeEq, PartialEq, Eq)]
-pub(crate) struct InitDefaults {
-    pub(crate) init_by_name: bool,
-    pub(crate) init_by_alias: bool,
-    pub(crate) alias_generator: Option<PydanticAliasGenerator>,
-    pub(crate) pydantic_validation_flags: PydanticValidationFlags,
-}
-
-impl Default for InitDefaults {
-    fn default() -> Self {
-        Self {
-            init_by_name: false,
-            init_by_alias: true,
-            alias_generator: None,
-            pydantic_validation_flags: PydanticValidationFlags::default(),
-        }
-    }
-}
-
-/// The dataclass flavor. `auto_attribs` is attrs-only; both variants carry the
-/// `field_specifiers` recognized as field declarations (e.g. `attr.ib`).
+/// The dataclass flavor. Every variant carries the `field_specifiers` of its `dataclass_transform`,
+/// which are recognized as field declarations (e.g. `attr.ib`).
 #[derive(Clone, Debug, TypeEq, PartialEq, Eq)]
 pub(crate) enum DataclassKind {
     Dataclass {
+        /// Empty for the standard `dataclass`, which recognizes `dataclasses.field` instead.
         field_specifiers: Vec<CalleeKind>,
         is_stdlib_dataclass: bool,
     },
@@ -679,18 +647,73 @@ pub(crate) enum DataclassKind {
         hash: Option<bool>,
         field_specifiers: Vec<CalleeKind>,
     },
+    /// A subclass of Pydantic's `BaseModel`, `RootModel` or `BaseSettings`.
+    PydanticModel {
+        model_kind: PydanticModelKind,
+        pydantic: PydanticMetadata,
+        field_specifiers: Vec<CalleeKind>,
+    },
+    /// A class decorated with `@pydantic.dataclasses.dataclass`, or a subclass of one.
+    PydanticDataclass {
+        pydantic: PydanticMetadata,
+        /// The config that the class reads, which its subclasses inherit as a whole.
+        config: PydanticConfigDict,
+        field_specifiers: Vec<CalleeKind>,
+    },
 }
 
 impl DataclassKind {
-    pub(crate) fn field_specifiers(&self) -> &[CalleeKind] {
-        match self {
+    /// Whether a call to `callee` declares a field of this dataclass.
+    pub(crate) fn is_field_specifier(&self, callee: &CalleeKind) -> bool {
+        let field_specifiers = match self {
+            Self::Dataclass {
+                is_stdlib_dataclass: true,
+                ..
+            } => return callee.is_dataclasses_field(),
             Self::Dataclass {
                 field_specifiers, ..
             }
             | Self::Attrs {
                 field_specifiers, ..
+            }
+            | Self::PydanticModel {
+                field_specifiers, ..
+            }
+            | Self::PydanticDataclass {
+                field_specifiers, ..
             } => field_specifiers,
+        };
+        field_specifiers.contains(callee)
+    }
+
+    /// The Pydantic data of a Pydantic model or dataclass.
+    pub(crate) fn pydantic(&self) -> Option<&PydanticMetadata> {
+        match self {
+            Self::PydanticModel { pydantic, .. } | Self::PydanticDataclass { pydantic, .. } => {
+                Some(pydantic)
+            }
+            Self::Dataclass { .. } | Self::Attrs { .. } => None,
         }
+    }
+
+    /// Whether this is a Pydantic model or dataclass.
+    pub(crate) fn is_pydantic(&self) -> bool {
+        self.pydantic().is_some()
+    }
+
+    pub(crate) fn pydantic_model_kind(&self) -> Option<PydanticModelKind> {
+        match self {
+            Self::PydanticModel { model_kind, .. } => Some(*model_kind),
+            _ => None,
+        }
+    }
+
+    /// Whether `name` is excluded from the class's fields. A Pydantic model treats every name with
+    /// a leading underscore, including dunder names, as a private attribute or plain class
+    /// attribute, so it is neither a field nor frozen. A Pydantic dataclass follows the standard
+    /// dataclass rules, which have no such exclusion.
+    pub(crate) fn excludes_field_name(&self, name: &Name) -> bool {
+        matches!(self, Self::PydanticModel { .. }) && name.starts_with('_')
     }
 }
 
@@ -705,13 +728,7 @@ pub(crate) struct DataclassMetadata {
     /// duplicating every instance-field name.
     pub(crate) pseudo_field_names: SmallSet<Name>,
     pub(crate) kws: DataclassKeywords,
-    pub(crate) alias_keyword: Name,
-    pub(crate) init_defaults: InitDefaults,
-    /// Whether a default can be passed positionally to field specifier calls
-    pub(crate) default_can_be_positional: bool,
-    /// Fields targeted by `@field_validator(mode='before'|'plain')`, including inherited.
-    pub(crate) pydantic_before_validator_fields: SmallSet<Name>,
-    /// Which dataclass flavor this is; carries attrs `auto_attribs`.
+    /// Which dataclass flavor this is, with the data that only that flavor uses.
     pub(crate) kind: DataclassKind,
     /// Whether this class copied its metadata from a base rather than computing it from its own
     /// dataclass decorator or `dataclass_transform`. Only classes with non-inherited metadata get
@@ -730,8 +747,14 @@ impl DataclassMetadata {
     /// Whether a model validator, or a field validator with unknown targets, can replace the raw
     /// input of every field.
     pub(crate) fn pydantic_validator_replaces_all_input(&self) -> bool {
-        self.pydantic_before_validator_fields
-            .contains(&Name::new_static("*"))
+        self.pydantic_validator_targets(&Name::new_static("*"))
+    }
+
+    /// Whether a before or plain field validator targets `name`.
+    pub(crate) fn pydantic_validator_targets(&self, name: &Name) -> bool {
+        self.kind
+            .pydantic()
+            .is_some_and(|pydantic| pydantic.before_validator_fields.contains(name))
     }
 
     /// Whether validation can accept input outside this field's declared type.
@@ -740,7 +763,7 @@ impl DataclassMetadata {
         name: &Name,
         keywords: Option<&DataclassFieldKeywords>,
     ) -> bool {
-        self.pydantic_before_validator_fields.contains(name)
+        self.pydantic_validator_targets(name)
             || keywords.is_some_and(|keywords| keywords.pydantic_has_custom_schema)
     }
 
@@ -750,7 +773,8 @@ impl DataclassMetadata {
         name: &Name,
         keywords: &DataclassFieldKeywords,
     ) -> bool {
-        !keywords.strict.unwrap_or(self.kws.strict)
+        self.kind.is_pydantic()
+            && !keywords.strict.unwrap_or(self.kws.strict)
             && keywords.converter_param.is_none()
             && !self.pydantic_field_accepts_any_input(name, Some(keywords))
     }
@@ -765,6 +789,8 @@ pub(crate) struct DjangoModelMetadata {
     pub(crate) foreign_key_like_fields: Vec<Name>,
     /// Names of fields with choices=...
     pub(crate) fields_with_choices: Vec<Name>,
+    /// The model's own `Meta` declaration, before Django applies inheritance.
+    pub(crate) manager_meta: Option<DjangoManagerMeta>,
 }
 
 #[derive(Clone, Debug, TypeEq, PartialEq, Eq, Default)]

@@ -23,6 +23,7 @@ Pyrefly’s language server powers a complete editing experience while **fully d
 ### [Go to definition](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_definition)
 
 Jump to where a symbol was originally defined with a click or <kbd>F12</kbd>. If there is both a `.pyi` and `.py` file, we will jump to the `.py`.
+<Since version="1.6.0">If the symbol has several definitions, such as one in each branch of an `if`, your editor shows all of them.</Since>
 <video
   src="/videos/go-to-definition.mp4"
   width="720"
@@ -529,8 +530,6 @@ automatically-detected language servers.
 
 Pyrefly also provides language services to [Marimo notebooks](https://marimo.io/). See
 [Language Server Protocol](https://docs.marimo.io/guides/editor_features/language_server/#pyrefly) for how to enable it.
-
-Notebook support is experimental. Please report any bugs on our Github.
 
 ---
 ### [Call Hierarchy](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_prepareCallHierarchy)

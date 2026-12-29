@@ -2499,6 +2499,17 @@ def h(x):
 );
 
 testcase!(
+    bug = "`callable` passed as a value should narrow to `Callable[..., Any]`",
+    test_builtins_callable_as_value,
+    r#"
+from typing import Callable, assert_type
+
+def f(xs: list[object]):
+    assert_type(filter(callable, xs), filter[Callable[..., object]])
+    "#,
+);
+
+testcase!(
     test_narrow_union,
     r#"
 from typing import Any, Callable, assert_type
@@ -3148,6 +3159,32 @@ class KwTypedDict(Protocol):
     def __call__(self, *, b: B) -> None: ...
 def kw_typed_dict(*args: Any, b: A, **kwargs: Any) -> None: ...
 x8: KwTypedDict = kw_typed_dict  # E: is not assignable to `KwTypedDict`
+    "#,
+);
+
+testcase!(
+    test_gradual_variadics_match_ellipsis,
+    r#"
+from typing import Any, Callable, Protocol
+
+class Gradual(Protocol):
+    def __call__(self, *args: Any, **kwargs: Any) -> str: ...
+
+class Literal(Protocol):
+    def __call__(self, *args: object, **kwargs: object) -> str: ...
+
+def narrow(x: int) -> str:
+    return str(x)
+
+def wide(*args: object, **kwargs: object) -> str:
+    return ""
+
+gradual: Gradual = narrow
+ellipsis: Callable[..., str] = narrow
+any_arg: Callable[[Any], str] = narrow
+int_arg: Callable[[int], str] = any_arg
+literal: Literal = narrow  # E: is not assignable to `Literal`
+literal_ok: Literal = wide
     "#,
 );
 

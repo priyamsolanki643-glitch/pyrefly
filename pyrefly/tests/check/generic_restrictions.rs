@@ -2109,6 +2109,382 @@ def g[T: (A, B)](t: type[T]) -> T:
 );
 
 testcase!(
+    test_narrow_type_var_by_the_class_that_bounds_it,
+    r#"
+from typing import reveal_type
+
+class Base: ...
+class A(Base):
+    def f(self) -> None:
+        # The class of `self` is `A` or a subclass of it.
+        if type(self) == Base:
+            reveal_type(self)  # E: revealed type: Never
+
+def f[T: int, U: A](x: T, y: U) -> None:
+    # An `int` is assignable to `float`, but not an instance of it.
+    if isinstance(x, float):
+        reveal_type(x)  # E: revealed type: Never
+    if type(y) == Base:
+        reveal_type(y)  # E: revealed type: Never
+"#,
+);
+
+testcase!(
+    test_attribute_of_type_var_with_unknown_base,
+    r#"
+from typing import Any, assert_type
+
+class A(Any):
+    a: int
+
+def f[T: A](x: T, cls: type[T]) -> None:
+    assert_type(x.a, int)
+    assert_type(x.unknown, Any)
+    assert_type(cls.unknown, Any)
+"#,
+);
+
+testcase!(
+    test_value_of_type_var_bounded_by_enum,
+    r#"
+from enum import Enum
+from typing import Literal, assert_type
+
+class Color(Enum):
+    RED = 1
+    BLUE = 2
+
+def f[T: Color](x: T) -> None:
+    assert_type(x.value, Literal[1, 2])
+"#,
+);
+
+testcase!(
+    test_protocol_member_mentions_type_var,
+    r#"
+from typing import Any, Generator, Iterator, Protocol, Self, assert_type
+
+class A:
+    def __await__(self) -> Generator[Any, None, Self]: ...
+    def __iter__(self) -> Iterator[Self]: ...
+    def copy(self) -> Self: ...
+    async def enter(self) -> Self:
+        assert_type(list(self), list[Self])
+        return await self
+
+class Copy[T](Protocol):
+    def copy(self) -> T: ...
+
+def copy[T](x: Copy[T]) -> T: ...
+
+async def f[T: A](x: T) -> T:
+    assert_type(list(x), list[T])
+    assert_type(copy(x), T)
+    return await x
+
+class B(Copy[int]): ...
+
+def nominal[T: B](x: T) -> None:
+    assert_type(copy(x), int)
+
+class CopySelf(Protocol):
+    def copy(self) -> Self: ...
+
+class C:
+    def copy(self) -> "C": ...
+
+# `C` matches the protocol, so its subclasses do, even if their `copy` returns a `C`.
+def bound[T: C](x: T) -> CopySelf:
+    return x
+"#,
+);
+
+testcase!(
+    test_descriptor_gets_type_var,
+    r#"
+from typing import Any, assert_type, overload
+
+class Me:
+    def __get__[O](self, obj: O, owner: type[O]) -> O: ...
+
+class Item:
+    @overload
+    def __get__(self, obj: "A[int]", owner: Any) -> int: ...
+    @overload
+    def __get__(self, obj: "A[str]", owner: Any) -> str: ...
+    def __get__(self, obj: Any, owner: Any) -> Any: ...
+
+class A[T]:
+    me = Me()
+    item = Item()
+
+def f[T: A[int]](x: T) -> T:
+    assert_type(x.item, int)
+    return x.me
+"#,
+);
+
+testcase!(
+    test_classmethod_of_narrowed_type_var,
+    r#"
+from typing import Self, reveal_type
+
+class A: ...
+
+class B:
+    @classmethod
+    def make(cls) -> Self: ...
+
+def f[T: A](x: T) -> T:
+    if isinstance(x, B):
+        reveal_type(x.make())  # E: revealed type: B & T
+        return x.make()
+    return x
+"#,
+);
+
+// The value is an instance of the class that bounds the type variable and of the class that it is
+// narrowed to.
+testcase!(
+    test_narrowed_type_var_has_attributes_of_both_classes,
+    r#"
+from typing import Self, assert_type
+
+class A:
+    a: int
+    @classmethod
+    def make(cls) -> Self: ...
+
+class B:
+    b: str
+    def narrow_self(self) -> None:
+        if isinstance(self, A):
+            assert_type(self.a, int)
+            assert_type(self.b, str)
+
+def narrow[T: A](x: T, cls: type[T]) -> T:
+    if isinstance(x, B):
+        assert_type(x.a, int)
+        assert_type(x.b, str)
+        return x.make()
+    if issubclass(cls, B):
+        assert_type(cls.a, int)
+        assert_type(cls.b, str)
+        {cls: "a class object is hashable"}
+        return cls.make()
+    return x
+
+# The same goes for the attributes of a value that has the type of a class.
+def narrow_class(x: A) -> A:
+    if isinstance(x, B):
+        assert_type(x.a, int)
+        assert_type(x.b, str)
+        return x.make()
+    return x
+"#,
+);
+
+testcase!(
+    test_overloads_reject_bound_of_type_var,
+    r#"
+from typing import assert_type, overload
+
+class A:
+    @overload
+    def method(self: "B", x: int) -> int: ...
+    @overload
+    def method(self: "C", x: int) -> str: ...
+    def method(self, x: int) -> int | str: ...
+
+    @overload
+    @classmethod
+    def make(cls: "type[B]") -> int: ...
+    @overload
+    @classmethod
+    def make(cls: "type[C]") -> str: ...
+    @classmethod
+    def make(cls) -> int | str: ...
+
+class B(A): ...
+
+class C(A): ...
+
+class D(A):
+    def call(self) -> None:
+        self.method(1)  # E: No matching overload found for function `A.method` with receiver `Self@D`
+
+def call[T: C, U: D](x: T, y: U, cls: type[U], d: D) -> None:
+    assert_type(x.method(1), str)
+    y.method(1)  # E: No matching overload found for function `A.method` with receiver `U`
+    # The message lists the overloads with the receiver, and does not mention the argument.
+    y.method("")  # E: (self: C, x: int) -> str
+    cls.make()  # E: No matching overload found for function `A.make` with receiver `type[U]`
+    d.method(1)  # E: No matching overload found for function `A.method` with receiver `D`
+"#,
+);
+
+// The class of `NotImplemented` has an unknown base, so that every operator method can return it.
+testcase!(
+    test_value_of_class_with_unknown_base_as_type_var,
+    r#"
+from typing import Any, Self
+
+class Unknown(Any): ...
+
+def returned[T](x: T, y: Unknown) -> T:
+    return y
+
+class Box[T]:
+    items: list[T]
+    def add(self, item: Unknown) -> None:
+        self.items.append(item)
+    def __add__(self, other: object) -> Self:
+        return NotImplemented
+    def __mul__(self, other: object) -> T:
+        return NotImplemented
+"#,
+);
+
+// The narrowed value has the attributes of the class, and is still a `T`.
+testcase!(
+    test_narrow_type_var_to_class_with_unknown_base,
+    r#"
+from typing import Any, assert_type
+
+class A:
+    a: int
+class Unknown(Any):
+    u: int
+class SubUnknown(Unknown):
+    s: int
+
+def bounded[T: A](x: T, cls: type[T]) -> T:
+    if isinstance(x, Unknown):
+        assert_type(x.u, int)
+        x.a
+        xs: list[T] = [x]
+        return x
+    assert_type(x, T)
+    if issubclass(cls, Unknown):
+        assert_type(cls.u, int)
+        return cls()
+    return x
+
+def unknown_bound[T: Unknown](x: T) -> T:
+    if isinstance(x, SubUnknown):
+        assert_type(x.u, int)
+        assert_type(x.s, int)
+        return x
+    return x
+
+def constrained[T: (int, str)](x: T) -> T:
+    match x:
+        case Unknown():
+            return x
+        case _:
+            return x
+"#,
+);
+
+// A type variable is related to a type if its bound is, so these checks can succeed.
+testcase!(
+    test_narrow_type_var_to_subclass_of_bound,
+    r#"
+from typing import reveal_type
+
+class A: ...
+class B(A): ...
+class C: ...
+
+def bounded[T: A](x: T, cls: type[T], b: B, bs: list[B], c: C) -> None:
+    if x in bs:
+        reveal_type(x)  # E: revealed type: B & T
+    if x is b:
+        reveal_type(x)  # E: revealed type: B & T
+    if b is x:
+        reveal_type(b)  # E: revealed type: B & T
+    if x is c:
+        reveal_type(x)  # E: revealed type: Never
+    if cls in [B]:
+        reveal_type(cls)  # E: revealed type: type[B & T]
+
+def unbounded[T](x: T, cs: list[C]) -> None:
+    if x in cs:
+        reveal_type(x)  # E: revealed type: C & T
+
+def constrained[T: (A, C)](x: T, bs: list[B]) -> None:
+    if x in bs:
+        reveal_type(x)  # E: revealed type: B & T
+"#,
+);
+
+testcase!(
+    test_type_is_excludes_type_var,
+    r#"
+from typing import TypeIs, assert_type, final
+
+class A: ...
+@final
+class B: ...
+
+def is_instance[T](x: object, cls: type[T]) -> TypeIs[T]: ...
+
+def f[T: A, U, V: (A, str)](x: T | int, y: U | int, z: V | int, t: type[T], u: type[U], v: type[V]) -> None:
+    if not is_instance(x, t):
+        assert_type(x, int)
+    if not is_instance(y, u):
+        assert_type(y, int)
+    if not is_instance(z, v):
+        assert_type(z, int)
+    # The value is an `A`, but not every `A` is a `T`.
+    a: A | int = x
+    if not is_instance(a, t):
+        assert_type(a, A | int)
+
+# There is only one class that `cls` can be.
+def g[T: B](x: T | int, cls: type[T]) -> None:
+    if not isinstance(x, cls):
+        assert_type(x, int)
+"#,
+);
+
+// Nothing is known about the values of these type variables, so no check rules any of them out.
+testcase!(
+    test_narrow_type_var_with_unknown_bound,
+    r#"
+from typing import Any, TypeVar, reveal_type
+from foo import Base  # E: Cannot find module `foo`
+
+T = TypeVar("T", bound=Any)
+U = TypeVar("U", bound=Base)
+V = TypeVar("V", bound=int | Any)
+
+def any_bound(x: T, y: T | None, cls: type[T]) -> T:
+    if isinstance(x, list):
+        return x
+    reveal_type(x)  # E: revealed type: Any
+    if not isinstance(y, int):
+        reveal_type(y)  # E: revealed type: Any | None
+    if not issubclass(cls, int):
+        reveal_type(cls)  # E: revealed type: type[Any]
+    match x:
+        case int():
+            pass
+        case _:
+            reveal_type(x)  # E: revealed type: Any
+    return x
+
+def unknown_bound(x: U) -> None:
+    if not callable(x):
+        reveal_type(x)  # E: revealed type: Unknown
+
+def union_with_any(x: V) -> None:
+    if not isinstance(x, (int, str)):
+        reveal_type(x)  # E: revealed type: Any
+"#,
+);
+
+testcase!(
     test_binop_on_two_typevars_after_narrow_one,
     r#"
 from typing import reveal_type
@@ -2382,4 +2758,53 @@ class A: ...
 class C[T: (A, int)]: ...
 def f(c: C[foo.A]): ...  # E: Expected one of constraints `main.A`, `int` of type variable `T`, got `foo.A`
     "#,
+);
+
+testcase!(
+    test_rejected_hint_does_not_bound_outer_call,
+    r#"
+from typing import assert_type
+class A: ...
+class B: ...
+class Box[T]:
+    x: list[T]
+def bounded[U: Box[A] | Box[B]](x: U) -> U: ...
+def same[T](x: Box[T]) -> Box[T]: ...
+def test(a: Box[A], b: Box[B]) -> None:
+    assert_type(bounded(same(a)), Box[A])
+    assert_type(bounded(same(b)), Box[B])
+"#,
+);
+
+testcase!(
+    test_rejected_hint_of_overloaded_call_does_not_bound_outer_call,
+    r#"
+from typing import Any, assert_type, overload
+class A: ...
+class B: ...
+class Box[T]:
+    x: list[T]
+def bounded[U: Box[A] | Box[B]](x: U) -> U: ...
+@overload
+def same[T](x: Box[T]) -> Box[T]: ...
+@overload
+def same[T](x: Box[T], y: int) -> Box[T | int]: ...
+def same(x: Any, y: int = 0) -> Any: ...
+def test(a: Box[A], b: Box[B]) -> None:
+    assert_type(bounded(same(a)), Box[A])
+    assert_type(bounded(same(b)), Box[B])
+"#,
+);
+
+testcase!(
+    test_rejected_hint_of_overloaded_call_does_not_solve_empty_list,
+    r#"
+from typing import assert_type
+def test(rows: list[tuple[int, int]]) -> None:
+    rates = []
+    for a, b in rows:
+        rate = a / b if b else 0
+        rates.append(round(rate, 2))
+    assert_type(rates, list[float])
+"#,
 );

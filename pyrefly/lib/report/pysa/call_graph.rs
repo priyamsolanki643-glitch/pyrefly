@@ -13,6 +13,7 @@ use std::ops::Not;
 use std::sync::OnceLock;
 
 use dupe::Dupe;
+use fxhash::FxHashMap;
 use itertools::Either;
 use itertools::Itertools;
 use pyrefly_python::ast::Ast;
@@ -538,21 +539,21 @@ impl MaybeResolved<Vec1<PysaCallTarget<FunctionRef>>> {
                 call_targets: call_targets.into_vec(),
                 new_targets: vec![],
                 init_targets: vec![],
-                higher_order_parameters: HashMap::new(),
+                higher_order_parameters: FxHashMap::default(),
                 unresolved: Unresolved::False,
             },
             MaybeResolved::PartiallyResolved(call_targets, unresolved) => CallCallees {
                 call_targets: call_targets.into_vec(),
                 new_targets: vec![],
                 init_targets: vec![],
-                higher_order_parameters: HashMap::new(),
+                higher_order_parameters: FxHashMap::default(),
                 unresolved: Unresolved::True(unresolved),
             },
             MaybeResolved::Unresolved(unresolved) => CallCallees {
                 call_targets: vec![],
                 new_targets: vec![],
                 init_targets: vec![],
-                higher_order_parameters: HashMap::new(),
+                higher_order_parameters: FxHashMap::default(),
                 unresolved: Unresolved::True(unresolved),
             },
         }
@@ -617,8 +618,8 @@ pub(crate) struct CallCallees<Function: FunctionTrait> {
     pub(crate) init_targets: Vec<PysaCallTarget<Function>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) new_targets: Vec<PysaCallTarget<Function>>,
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    pub(crate) higher_order_parameters: HashMap<u32, HigherOrderParameter<Function>>,
+    #[serde(skip_serializing_if = "FxHashMap::is_empty")]
+    pub(crate) higher_order_parameters: FxHashMap<u32, HigherOrderParameter<Function>>,
     #[serde(skip_serializing_if = "Unresolved::is_resolved")]
     pub(crate) unresolved: Unresolved,
 }
@@ -629,7 +630,7 @@ impl<Function: FunctionTrait> CallCallees<Function> {
             call_targets: vec![],
             init_targets: vec![],
             new_targets: vec![],
-            higher_order_parameters: HashMap::new(),
+            higher_order_parameters: FxHashMap::default(),
             unresolved: Unresolved::False,
         }
     }
@@ -639,7 +640,7 @@ impl<Function: FunctionTrait> CallCallees<Function> {
             call_targets: call_targets.into_vec(),
             init_targets: vec![],
             new_targets: vec![],
-            higher_order_parameters: HashMap::new(),
+            higher_order_parameters: FxHashMap::default(),
             unresolved: Unresolved::False,
         }
     }
@@ -649,7 +650,7 @@ impl<Function: FunctionTrait> CallCallees<Function> {
             call_targets: vec![],
             init_targets: vec![],
             new_targets: vec![],
-            higher_order_parameters: HashMap::new(),
+            higher_order_parameters: FxHashMap::default(),
             unresolved: Unresolved::True(unresolved),
         }
     }
@@ -716,7 +717,7 @@ impl<Function: FunctionTrait> CallCallees<Function> {
 
     fn with_higher_order_parameters(
         &mut self,
-        higher_order_parameters: HashMap<u32, HigherOrderParameter<Function>>,
+        higher_order_parameters: FxHashMap<u32, HigherOrderParameter<Function>>,
     ) {
         self.higher_order_parameters = higher_order_parameters;
     }
@@ -1128,12 +1129,12 @@ impl<Function: FunctionTrait> ExpressionCallees<Function> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct CallGraph<ExpressionId: ExpressionIdTrait, Function: FunctionTrait>(
-    HashMap<ExpressionId, ExpressionCallees<Function>>,
+    FxHashMap<ExpressionId, ExpressionCallees<Function>>,
 );
 
 impl<ExpressionId: ExpressionIdTrait, Function: FunctionTrait> CallGraph<ExpressionId, Function> {
     #[cfg(test)]
-    pub(crate) fn from_map(map: HashMap<ExpressionId, ExpressionCallees<Function>>) -> Self {
+    pub(crate) fn from_map(map: FxHashMap<ExpressionId, ExpressionCallees<Function>>) -> Self {
         Self(map)
     }
 
@@ -1144,7 +1145,7 @@ impl<ExpressionId: ExpressionIdTrait, Function: FunctionTrait> CallGraph<Express
         self.0.into_iter()
     }
 
-    pub(crate) fn as_map(&self) -> &HashMap<ExpressionId, ExpressionCallees<Function>> {
+    pub(crate) fn as_map(&self) -> &FxHashMap<ExpressionId, ExpressionCallees<Function>> {
         &self.0
     }
 
@@ -1159,22 +1160,22 @@ impl<ExpressionId: ExpressionIdTrait, Function: FunctionTrait> Default
     for CallGraph<ExpressionId, Function>
 {
     fn default() -> Self {
-        Self(HashMap::new())
+        Self(FxHashMap::default())
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CallGraphs<ExpressionId: ExpressionIdTrait, Function: FunctionTrait>(
-    HashMap<Function, CallGraph<ExpressionId, Function>>,
+    FxHashMap<Function, CallGraph<ExpressionId, Function>>,
 );
 
 impl<ExpressionId: ExpressionIdTrait, Function: FunctionTrait> CallGraphs<ExpressionId, Function> {
     pub(crate) fn new() -> Self {
-        Self(HashMap::new())
+        Self(FxHashMap::default())
     }
 
     #[cfg(test)]
-    pub(crate) fn from_map(map: HashMap<Function, CallGraph<ExpressionId, Function>>) -> Self {
+    pub(crate) fn from_map(map: FxHashMap<Function, CallGraph<ExpressionId, Function>>) -> Self {
         Self(map)
     }
 
@@ -1530,7 +1531,7 @@ enum ResolveCallCallees {
 struct ResolveCallResult {
     callees: ResolveCallCallees,
     // None if resolve_call() was called with resolve_higher_order_parameters = false.
-    higher_order_parameters: Option<HashMap<u32, HigherOrderParameter<FunctionRef>>>,
+    higher_order_parameters: Option<FxHashMap<u32, HigherOrderParameter<FunctionRef>>>,
 }
 
 impl ResolveCallResult {
@@ -1647,21 +1648,12 @@ impl<'a> CallGraphVisitor<'a> {
                     is_class_def: true,
                 }
             }
-            Type::Type(inner)
-                if is_class_method && matches!(*inner, Type::SelfType(_) | Type::ClassType(_)) =>
-            {
-                let class_type = match &*inner {
-                    Type::SelfType(ct) | Type::ClassType(ct) => ct,
-                    _ => unreachable!("guarded by matches! above"),
-                };
-                ReceiverClassResult {
-                    class: Some(ClassRef::from_class(
-                        class_type.class_object(),
-                        self.module_context,
-                    )),
-                    is_class_def: false,
-                }
-            }
+            Type::Type(inner) if is_class_method => ReceiverClassResult {
+                class: inner
+                    .general_class_type(self.module_context.resolver.type_env())
+                    .map(|class| ClassRef::from_class(class.class_object(), self.module_context)),
+                is_class_def: false,
+            },
             Type::AnonymousTypedDict(_) => ReceiverClassResult {
                 class: Some(ClassRef::from_class(
                     self.module_answers_context.stdlib.dict_object(),
@@ -1670,7 +1662,7 @@ impl<'a> CallGraphVisitor<'a> {
                 is_class_def: false,
             },
             Type::Quantified(quantified) => {
-                match quantified.restriction(self.module_context.resolver.type_env()) {
+                match &*quantified.restriction(self.module_context.resolver.type_env()) {
                     Restriction::Bound(bound) => {
                         // Use the bound of the type var as the base class.
                         self.receiver_class_from_type(bound, is_class_method)
@@ -2209,7 +2201,7 @@ impl<'a> CallGraphVisitor<'a> {
             call_targets: vec![],
             init_targets: init_targets.map(Vec1::into_vec).unwrap_or(vec![]),
             new_targets: new_targets.map(Vec1::into_vec).unwrap_or(vec![]),
-            higher_order_parameters: HashMap::new(),
+            higher_order_parameters: FxHashMap::default(),
             unresolved: init_unresolved.join(new_unresolved),
         }
     }
@@ -2297,7 +2289,7 @@ impl<'a> CallGraphVisitor<'a> {
                         method_callees(&function.1, callee_type, /* is_bound_method */ false)
                     }))
                 }
-                CallTarget::Class(class_type, _, _) => {
+                CallTarget::Class(class_type, _) => {
                     // Constructing a class instance.
                     let (init_method, new_method) = self
                         .module_context
@@ -2339,7 +2331,7 @@ impl<'a> CallGraphVisitor<'a> {
                         exclude_object_methods,
                     )
                 }
-                CallTarget::Intersect(targets) => self.resolve_pyrefly_target(
+                CallTarget::Intersect(_, targets) => self.resolve_pyrefly_target(
                     Some(CallTargetLookup::Ok(Box::new(CallTarget::Union(
                         targets.into_iter().map(|member| member.target).collect(),
                     )))),
@@ -2822,7 +2814,7 @@ impl<'a> CallGraphVisitor<'a> {
                     .collect::<Vec<_>>(),
                 init_targets: vec![],
                 new_targets: vec![],
-                higher_order_parameters: HashMap::new(),
+                higher_order_parameters: FxHashMap::default(),
                 unresolved: Unresolved::False,
             }
         };
@@ -2860,10 +2852,10 @@ impl<'a> CallGraphVisitor<'a> {
     /// with the callable class type, it likely just passes it through without calling.
     fn filter_implicit_dunder_calls(
         &self,
-        mut higher_order_parameters: HashMap<u32, HigherOrderParameter<FunctionRef>>,
+        mut higher_order_parameters: FxHashMap<u32, HigherOrderParameter<FunctionRef>>,
         callee: &Expr,
         outer_call_targets: &[PysaCallTarget<FunctionRef>],
-    ) -> HashMap<u32, HigherOrderParameter<FunctionRef>> {
+    ) -> FxHashMap<u32, HigherOrderParameter<FunctionRef>> {
         // Only filter when there's exactly one outer callee target.
         if outer_call_targets.len() != 1 {
             return higher_order_parameters;
@@ -2918,9 +2910,9 @@ impl<'a> CallGraphVisitor<'a> {
     fn resolve_higher_order_parameters(
         &self,
         call_arguments: Option<&ruff_python_ast::Arguments>,
-    ) -> HashMap<u32, HigherOrderParameter<FunctionRef>> {
+    ) -> FxHashMap<u32, HigherOrderParameter<FunctionRef>> {
         if call_arguments.is_none() {
-            return HashMap::new();
+            return FxHashMap::default();
         }
         call_arguments
             .unwrap()
@@ -3712,13 +3704,15 @@ impl<'a> CallGraphVisitor<'a> {
     fn resolve_and_register_return_shim(&mut self, return_stmt: &StmtReturn) {
         let extract_inner_class_and_argument_mapping = |type_| match type_ {
             Type::ClassDef(class) => Some((class, ReturnShimArgumentMapping::ReturnExpression)),
-            Type::ClassType(class_type) | Type::SelfType(class_type) => {
+            _ => {
+                let class_type =
+                    type_.general_class_type(self.module_context.resolver.type_env())?;
                 let class_object = class_type.class_object();
                 let mut targs = class_type.targs().iter_paired().map(|(_, targ)| targ);
                 if let Some(targ) = targs.next()
                     && (class_object == self.module_answers_context.stdlib.list_object()
                         || class_object == self.module_answers_context.stdlib.set_object()
-                        || class_type == self.module_answers_context.stdlib.sequence(targ.clone()))
+                        || *class_type == self.module_answers_context.stdlib.sequence(targ.clone()))
                 {
                     match targ {
                         Type::ClassType(class_type) => Some((
@@ -3731,7 +3725,6 @@ impl<'a> CallGraphVisitor<'a> {
                     Some((*class_object, ReturnShimArgumentMapping::ReturnExpression))
                 }
             }
-            _ => None,
         };
         if let Some(Some(graphql_decorator)) = self.matching_graphql_decorators.last()
             && let Some(return_expression_type) =

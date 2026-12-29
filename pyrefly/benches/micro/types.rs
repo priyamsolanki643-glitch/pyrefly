@@ -7,7 +7,8 @@
 
 //! Microbenchmarks of type system features: enums and exhaustiveness, protocols, type
 //! parameters, narrowing by patterns and `isinstance`, typed dicts, overloads, constructors,
-//! attribute and method dispatch, and return type inference.
+//! contextual typing under union hints, nested contexts and failed hinted attempts, attribute and
+//! method dispatch, and return type inference.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -87,6 +88,28 @@ fn protocol_binding_mismatch(methods: usize, bindings: usize) -> String {
         "from typing import Protocol\n\
          class Runner(Protocol):\n{decls}\n\
          class Concrete:\n{wrong}\n{uses}"
+    )
+}
+
+/// Check a class against a protocol `checks` times. The `methods` methods of each return the
+/// protocol or the class itself, so checking a member leads back to the check in progress. With
+/// `errors`, the last member doesn't match.
+fn recursive_protocol_checks(methods: usize, checks: usize, errors: bool) -> String {
+    let declare = |returns: &str, last: &str| {
+        let methods = joined(methods, "\n", |i| {
+            format!("    def foo{i}(self) -> {returns}: ...")
+        });
+        format!("{methods}\n    def bar(self) -> {last}: ...")
+    };
+    let foo = declare("Foo", "int");
+    let a = declare("A", if errors { "str" } else { "int" });
+    let checks = joined(checks, "\n", |i| format!("x{i}: Foo = a"));
+    format!(
+        "from __future__ import annotations\n\
+         from typing import Protocol\n\
+         class Foo(Protocol):\n{foo}\n\
+         class A:\n{a}\n\
+         a = A()\n{checks}\n"
     )
 }
 
@@ -256,6 +279,59 @@ fn overload_resolution(overloads: usize, calls: usize) -> String {
     src
 }
 
+/// `overloads` `@overload` signatures whose inputs pair a class with a protocol that the other
+/// classes lack a member of, so every pair of signatures has disjoint inputs and incompatible
+/// returns. Exercises the overload consistency checks, which compare every pair of signatures;
+/// no errors.
+fn overload_consistency(overloads: usize) -> String {
+    let mut src = String::from("from typing import Protocol, overload\n");
+    for i in 0..overloads {
+        let _ = writeln!(
+            src,
+            "class Foo{i}:\n    def __len__(self) -> int: ...\n    def bar{i}(self) -> int: ...\nclass HasBar{i}(Protocol):\n    def __len__(self) -> int: ...\n    def bar{i}(self) -> int: ..."
+        );
+    }
+    for i in 0..overloads {
+        let _ = writeln!(
+            src,
+            "@overload\ndef baz(x: Foo{i} | HasBar{i}, y: list[Foo{i}]) -> Foo{i}: ..."
+        );
+    }
+    src.push_str("def baz(x, y): return x\n");
+    src
+}
+
+/// `overloads` `@overload` signatures that differ only in a literal first parameter and share
+/// three parameters whose type is a union of `members` generic classes specialized with `Any`,
+/// plus `calls` functions that pass an unannotated parameter as the first argument. Every
+/// signature matches each call, so choosing between them asks, for each shared parameter,
+/// whether its type is equivalent in every signature. With `unknown_names`, each call's last
+/// argument is an undefined name, so `calls` errors; otherwise none.
+fn overload_shared_params(
+    members: usize,
+    overloads: usize,
+    calls: usize,
+    unknown_names: bool,
+) -> String {
+    let classes = joined(members, "\n", |i| format!("class Foo{i}(Generic[T]): ..."));
+    let value = joined(members, " | ", |i| format!("Foo{i}[Any]"));
+    let signatures = joined(overloads, "\n", |i| {
+        format!(
+            "@overload\ndef bar(mode: Literal[\"m{i}\"], a: Value, b: Value, c: Value) -> Foo{i}[int]: ..."
+        )
+    });
+    let last = if unknown_names { "missing" } else { "x" };
+    let functions = joined(calls, "\n", |i| {
+        format!(
+            "def baz{i}(mode, x: Foo{}[int]):\n    return bar(mode, x, x, {last})",
+            i % members
+        )
+    });
+    format!(
+        "from typing import Any, Generic, Literal, TypeVar, overload\nT = TypeVar(\"T\")\n{classes}\nValue = {value} | None\n{signatures}\ndef bar(mode, a, b, c): return a\n{functions}\n"
+    )
+}
+
 /// Each layer pushes `Base[object]` inward. Treating the leaf's soft diagnostic as
 /// a failed contextual attempt makes every layer retry, producing exponential work.
 fn nested_generic_constructor_soft_error(depth: usize) -> String {
@@ -278,6 +354,38 @@ class Leaf(Base[T], Generic[T]):
     def __init__(self, value: T) -> None: ...
 
 result: Base[object] = {expression}
+"#
+    )
+}
+
+/// Single-key dict displays nested `depth` deep through `f(x: dict[str, T]) -> dict[str, T]`, with
+/// a gradual leaf, under a gradual hint. Each call's type variable receives the same nested lower
+/// bound twice: from the display inferred under the parameter type, and from the argument check.
+/// The erroring cases call `to_bad` wrongly at the leaf (`bad_level` 0), pass `f` an extra argument
+/// at level `bad_level`, or give the whole expression a hint it does not fit (`hint`).
+fn nested_generic_dict_displays(depth: usize, bad_level: Option<usize>, hint: &str) -> String {
+    let leaf_call = if bad_level == Some(0) {
+        "to_bad()"
+    } else {
+        "to_bad(1)"
+    };
+    let mut expression = format!(r#"{{"k": a, "j": {leaf_call}}}"#);
+    for level in 1..=depth {
+        let extra = if bad_level == Some(level) { ", 1" } else { "" };
+        expression = format!(r#"f({{"k": {expression}}}{extra})"#);
+    }
+    format!(
+        r#"
+from typing import Any
+
+class Bad: ...
+
+def to_bad(x: object) -> Bad: ...
+
+def f[T](x: dict[str, T]) -> dict[str, T]: ...
+
+def g(a: Any) -> None:
+    x: {hint} = {expression}
 "#
     )
 }
@@ -458,6 +566,244 @@ def scale(x, f): return x
     )
 }
 
+/// `members` TypedDicts `Td0`, `Td1`, ... with distinct `kind` tags and the given extra field, joined
+/// into the union `Node`.
+fn tagged_typed_dicts(members: usize, field: &str) -> String {
+    let classes = joined(members, "\n", |i| {
+        format!("class Td{i}(TypedDict):\n    kind: Literal['k{i}']\n    {field}")
+    });
+    let names = joined(members, ", ", |i| format!("Td{i}"));
+    format!(
+        "from __future__ import annotations\nfrom typing import Literal, TypedDict, Union\n{classes}\nNode = Union[{names}]\n"
+    )
+}
+
+/// A `list[Node]` literal of `items` dicts, each matching one of the last four of `members` tagged
+/// TypedDicts.
+fn typed_dict_union_list(members: usize, items: usize) -> String {
+    let entries = joined(items, ",\n    ", |j| {
+        format!("{{'kind': 'k{}', 'value': {j}}}", members - 1 - j % 4)
+    });
+    format!(
+        "{}items: list[Node] = [\n    {entries},\n]\n",
+        tagged_typed_dicts(members, "value: int")
+    )
+}
+
+/// A dict literal nested `depth` levels deep under a union of `members` TypedDicts whose `child` is
+/// `Node | None`, matching the last member at every level.
+fn nested_typed_dict_union(members: usize, depth: usize) -> String {
+    let mut literal = "None".to_owned();
+    for _ in 0..depth {
+        literal = format!("{{'kind': 'k{}', 'child': {literal}}}", members - 1);
+    }
+    format!(
+        "{}root: Node = {literal}\n",
+        tagged_typed_dicts(members, "child: Node | None")
+    )
+}
+
+/// `calls` calls of a generic `wrap(C{width-1}())` under the hint `list[C0] | ... | list[C{width-1}]`.
+fn generic_call_union_hint(width: usize, calls: usize) -> String {
+    let classes = joined(width, "\n", |i| format!("class C{i}: ..."));
+    let hint = joined(width, " | ", |i| format!("list[C{i}]"));
+    let calls = joined(calls, "\n", |j| {
+        format!("x{j}: Hint = wrap(C{}())", width - 1)
+    });
+    format!("{classes}\ntype Hint = {hint}\ndef wrap[T](x: T) -> list[T]: ...\n{calls}\n")
+}
+
+/// `count` lambdas under a union of `width` `Callable` types whose parameter classes each have one
+/// distinct method; every body calls the last class's method.
+fn lambda_callable_union(width: usize, count: usize) -> String {
+    let classes = joined(width, "\n", |i| {
+        format!("class P{i}:\n    def m{i}(self) -> int: ...")
+    });
+    let hint = joined(width, " | ", |i| format!("Callable[[P{i}], int]"));
+    let lambdas = joined(count, "\n", |j| {
+        format!("cb{j}: Handler = lambda a: a.m{}()", width - 1)
+    });
+    format!("from typing import Callable\n{classes}\ntype Handler = {hint}\n{lambdas}\n")
+}
+
+/// An overloaded `make` whose `overloads` signatures map `list[K{i}]` to `R{i}`, called `calls` times
+/// with a list literal matching the last overload under the union of every `R{i}`.
+fn overload_union_hint(overloads: usize, calls: usize) -> String {
+    let classes = joined(overloads, "\n", |i| {
+        format!("class K{i}: ...\nclass R{i}: ...")
+    });
+    let signatures = joined(overloads, "\n", |i| {
+        format!("@overload\ndef make(x: list[K{i}]) -> R{i}: ...")
+    });
+    let hint = joined(overloads, " | ", |i| format!("R{i}"));
+    let calls = joined(calls, "\n", |j| {
+        format!("r{j}: Result = make([K{}()])", overloads - 1)
+    });
+    format!(
+        "from typing import overload\n{classes}\ntype Result = {hint}\n{signatures}\ndef make(x): return x\n{calls}\n"
+    )
+}
+
+/// A well-typed literal of alternating dicts and lists nested `depth` levels deep under a recursive
+/// JSON alias.
+fn nested_json_literal(depth: usize) -> String {
+    let mut literal = "1".to_owned();
+    for level in 0..depth {
+        literal = if level % 2 == 0 {
+            format!("[{level}, 'item', None, {literal}]")
+        } else {
+            format!("{{'id': {level}, 'name': 'n', 'ok': True, 'items': {literal}}}")
+        };
+    }
+    format!(
+        "from typing import TypeAlias\nJSON: TypeAlias = int | str | float | bool | None | list[\"JSON\"] | dict[str, \"JSON\"]\ndoc: JSON = {literal}\n"
+    )
+}
+
+/// `f(f(...f(innermost)))` nested `depth` times under `hint`, where `f` maps `list[T]` to `list[T]`.
+fn nested_generic_calls(depth: usize, hint: &str, innermost: &str) -> String {
+    let mut call = innermost.to_owned();
+    for _ in 0..depth {
+        call = format!("f({call})");
+    }
+    format!("def f[T](x: list[T]) -> list[T]: ...\nx: {hint} = {call}\n")
+}
+
+/// `ident(ident(...ident(1)...))` nested `depth` times, assigned with the given annotation.
+fn nested_identity_calls(depth: usize, annotation: &str) -> String {
+    let call = (0..depth).fold("1".to_owned(), |call, _| format!("ident({call})"));
+    format!("def ident[T](x: T) -> T: ...\ny{annotation} = {call}\n")
+}
+
+/// Lambdas nested `depth` deep as the arguments of an `apply` whose `overloads` signatures take a
+/// callable of a distinct parameter class and an instance of it; only the last overload accepts the
+/// instance, which follows the lambda.
+fn nested_overloaded_lambdas(overloads: usize, depth: usize) -> String {
+    let last = overloads - 1;
+    let classes = joined(overloads, "\n", |i| format!("class A{i}:\n    tag: int"));
+    let signatures = joined(overloads, "\n", |i| {
+        format!("@overload\ndef apply[R](cb: Callable[[A{i}], R], x: A{i}) -> R: ...")
+    });
+    let mut body = format!("a{}.tag", depth - 1);
+    for level in (0..depth - 1).rev() {
+        body = format!(
+            "a{level}.tag + apply(lambda a{}: {body}, A{last}())",
+            level + 1
+        );
+    }
+    format!(
+        "from typing import Callable, overload\n{classes}\n{signatures}\ndef apply(cb, x): return cb(x)\nx: int = apply(lambda a0: {body}, A{last}())\n"
+    )
+}
+
+/// Three calls of a class whose `__new__` has `overloads` overloads for distinct classes followed by
+/// two that take displays, nested through dict and list displays. The innermost call's only display
+/// is an empty `{}`, which does not count toward the nesting depth that flattens kept displays.
+fn nested_overloaded_display_new(overloads: usize) -> String {
+    let classes = joined(overloads, "\n", |i| format!("class C{i}: ..."));
+    let signatures = joined(overloads, "\n", |i| {
+        format!(
+            "    @overload\n    def __new__(cls, spec: type[C{i}], *, meta: dict[str, Any] = ...) -> Spec: ..."
+        )
+    });
+    let call = (0..2).fold("Spec(C0, meta={})".to_owned(), |call, _| {
+        format!("Spec({{'names': ['a', 'b'], 'formats': [C1, {call}]}})")
+    });
+    format!(
+        "from __future__ import annotations\nfrom typing import Any, overload\n{classes}\n\
+         class Spec:\n{signatures}\n\
+         \x20   @overload\n    def __new__(cls, spec: dict[str, list[Any]], *, meta: dict[str, Any] = ...) -> Spec: ...\n\
+         \x20   @overload\n    def __new__(cls, spec: list[tuple[str, Any]], *, meta: dict[str, Any] = ...) -> Spec: ...\n\
+         \x20   def __new__(cls, spec: Any, *, meta: dict[str, Any] = {{}}) -> Spec: ...\n\
+         x = [{call}]\n"
+    )
+}
+
+/// An annotation nested `depth` levels deep, alternating `dict[str, ... | None]` and `list[...]`,
+/// with a matching literal.
+fn nested_annotation_literal(depth: usize) -> String {
+    let mut ty = "int".to_owned();
+    let mut literal = "1".to_owned();
+    for level in 0..depth {
+        if level % 2 == 0 {
+            ty = format!("list[{ty}]");
+            literal = format!("[{literal}]");
+        } else {
+            ty = format!("dict[str, {ty} | None]");
+            literal = format!("{{'a': {literal}, 'b': None}}");
+        }
+    }
+    format!("x: {ty} = {literal}\n")
+}
+
+/// `x: list[list[...list[int]...]] = [[...["a"]...]]` with `depth` levels: one error at the leaf.
+fn nested_list_wrong_leaf(depth: usize) -> String {
+    let ty = (0..depth).fold("int".to_owned(), |ty, _| format!("list[{ty}]"));
+    let literal = (0..depth).fold("'a'".to_owned(), |e, _| format!("[{e}]"));
+    format!("x: {ty} = {literal}\n")
+}
+
+/// `lists` `list[int]` literals of `elements` large context-insensitive expressions plus one `str`
+/// element each, so every list is one error.
+fn list_wrong_element(lists: usize, elements: usize) -> String {
+    let element = "o.child.count * n + o.child.child.size() - len(s) // 2 + abs(n - o.count) * 3";
+    let lists = joined(lists, "\n", |j| {
+        let elements = joined(elements, ", ", |_| element.to_owned());
+        format!("    xs{j}: list[int] = [{elements}, 'bad']")
+    });
+    format!(
+        "class Obj:\n    count: int\n    child: \"Obj\"\n    def size(self) -> int: ...\ndef f(o: Obj, n: int, s: str) -> None:\n{lists}\n"
+    )
+}
+
+/// `count` generic calls whose return type, unified with the hint first, pins type parameters
+/// that the arguments contradict.
+fn conflicting_return_hint(count: usize) -> String {
+    let calls = joined(count, "\n", |j| {
+        format!(
+            "    a{j}: float = first(ints)\n    b{j}: Sequence[float] = to_list(ints)\n    c{j}: Mapping[str, float] = to_dict(table)\n    d{j}: tuple[float, object] = pair(1, ints)"
+        )
+    });
+    format!(
+        "from collections.abc import Iterable, Mapping, Sequence\n\
+         def first[T](xs: list[T]) -> T: ...\n\
+         def to_list[T](xs: Iterable[T]) -> list[T]: ...\n\
+         def to_dict[K, V](d: dict[K, V]) -> dict[K, V]: ...\n\
+         def pair[T](x: T, xs: list[T]) -> tuple[T, T]: ...\n\
+         def f(ints: list[int], table: dict[str, int]) -> None:\n{calls}\n"
+    )
+}
+
+/// `count` well-typed functions of everyday contextual patterns: annotated literals, keyword
+/// arguments, `sorted` with a key lambda, dataclass construction, comprehensions and `dict.get`.
+fn everyday_contextual_module(count: usize) -> String {
+    let functions = joined(count, "\n", |i| {
+        format!(
+            r#"def process{i}(items: list[Item], index: dict[str, list[int]]) -> Item | None:
+    names: list[str] = [it.name for it in items]
+    by_name: dict[str, Item] = {{it.name: it for it in items}}
+    seen: set[str] = {{"a", "b"}}
+    ordered = sorted(items, key=lambda it: it.name)
+    total: float = sum(it.price for it in items)
+    ids = index.get("k{i}", [])
+    pairs: list[tuple[str, int]] = [("a", 1), ("b", {i})]
+    config: dict[str, int | str | None] = {{"retries": 3, "mode": "fast", "owner": None}}
+    extra: list[int] | None = None if ids else []
+    item = Item(name="x{i}", price=1.5, tags=["a", "b"])
+    if not ordered or item.name in seen:
+        return None
+    return max(ordered, key=lambda it: it.price)
+"#
+        )
+    });
+    format!(
+        "from dataclasses import dataclass, field\n\
+         @dataclass\n\
+         class Item:\n    name: str\n    price: float\n    tags: list[str] = field(default_factory=list)\n\
+         {functions}"
+    )
+}
+
 fn comment_heavy_module(c: &mut Criterion) {
     measure(c, "comment_lines_20000", comment_lines(20_000), 0);
 }
@@ -514,6 +860,20 @@ fn protocol_mismatch(c: &mut Criterion) {
         protocol_binding_mismatch(100, 10),
         10,
     );
+}
+
+fn recursive_protocol(c: &mut Criterion) {
+    for (name, errors) in [
+        ("recursive_protocol_checks_30x300", false),
+        ("recursive_protocol_errors_30x300", true),
+    ] {
+        measure(
+            c,
+            name,
+            recursive_protocol_checks(30, 300, errors),
+            if errors { 300 } else { 0 },
+        );
+    }
 }
 
 /// Reading a type parameter's default or bound must stay cheap: displaying a type compares each
@@ -618,6 +978,32 @@ fn overloads(c: &mut Criterion) {
         overload_resolution(10, 20),
         1,
     );
+    measure(c, "overload_consistency_64", overload_consistency(64), 0);
+    let mut group = c.benchmark_group("overload_shared_params");
+    for (name, unknown_names, expected_errors) in
+        [("well_typed_32", false, 0), ("unknown_names_32", true, 32)]
+    {
+        let code = Arc::new(FileContents::from_source(overload_shared_params(
+            32,
+            8,
+            32,
+            unknown_names,
+        )));
+        group.bench_function(
+            name,
+            checked(
+                || {
+                    assert_eq!(
+                        check_module(code.dupe(), "bench", BENCH_FILE),
+                        expected_errors,
+                        "{name}"
+                    )
+                },
+                || check_module(code.dupe(), "bench", BENCH_FILE),
+            ),
+        );
+    }
+    group.finish();
 }
 
 fn nested_generic_constructor(c: &mut Criterion) {
@@ -660,6 +1046,19 @@ def f(value: int | str) -> None:
         nested_generic_constructor_soft_error(12),
         1,
     );
+    for (case, bad_level, hint) in [
+        ("", None, "dict[str, Any]"),
+        ("_wrong_leaf", Some(0), "dict[str, Any]"),
+        ("_wrong_middle", Some(8), "dict[str, Any]"),
+        ("_wrong_outer", None, "int"),
+    ] {
+        measure(
+            c,
+            &format!("nested_generic_dict_displays{case}_16"),
+            nested_generic_dict_displays(16, bad_level, hint),
+            usize::from(!case.is_empty()),
+        );
+    }
     for depth in [8, 12] {
         measure(
             c,
@@ -702,6 +1101,85 @@ fn nested_nongeneric_constructor(c: &mut Criterion) {
         nested_nongeneric_constructor_union_hint(5),
         0,
     );
+}
+
+/// Contextual typing: union hints tried member by member, nested contexts that multiply those
+/// attempts, hinted attempts that fail and are inferred again without the hint, generic calls whose
+/// return hint conflicts with their arguments, and ordinary code that uses hints everywhere.
+fn contextual_typing(c: &mut Criterion) {
+    let cases = [
+        (
+            "typed_dict_union_list_32x64",
+            typed_dict_union_list(32, 64),
+            0,
+        ),
+        (
+            "nested_typed_dict_union_3x8",
+            nested_typed_dict_union(3, 8),
+            0,
+        ),
+        (
+            "generic_call_union_hint_32x64",
+            generic_call_union_hint(32, 64),
+            0,
+        ),
+        // Hints of more than 32 members are not decomposed, so wider unions skip this path.
+        (
+            "lambda_callable_union_32x64",
+            lambda_callable_union(32, 64),
+            0,
+        ),
+        ("overload_union_hint_16x64", overload_union_hint(16, 64), 0),
+        ("nested_json_literal_32", nested_json_literal(32), 0),
+        (
+            "nested_generic_calls_12",
+            nested_generic_calls(12, "list[int]", "[1]"),
+            0,
+        ),
+        (
+            "nested_generic_calls_union_hint_12",
+            nested_generic_calls(12, "list[int] | list[str] | None", "[1]"),
+            0,
+        ),
+        (
+            "nested_generic_calls_wrong_leaf_12",
+            nested_generic_calls(12, "list[int]", "['a']"),
+            1,
+        ),
+        ("nested_identity_calls_12", nested_identity_calls(12, ""), 0),
+        (
+            "nested_identity_calls_annotated_12",
+            nested_identity_calls(12, ": int"),
+            0,
+        ),
+        (
+            "nested_overloaded_lambdas_4x4",
+            nested_overloaded_lambdas(4, 4),
+            0,
+        ),
+        // The innermost display is inferred once per combination of the three calls' candidates.
+        (
+            "nested_overloaded_display_new_16",
+            nested_overloaded_display_new(16),
+            0,
+        ),
+        (
+            "nested_annotation_literal_14",
+            nested_annotation_literal(14),
+            0,
+        ),
+        ("nested_list_wrong_leaf_14", nested_list_wrong_leaf(14), 1),
+        ("list_wrong_element_16x32", list_wrong_element(16, 32), 16),
+        ("conflicting_return_hint_64", conflicting_return_hint(64), 0),
+        (
+            "everyday_contextual_module_32",
+            everyday_contextual_module(32),
+            0,
+        ),
+    ];
+    for (name, source, expected_errors) in cases {
+        measure(c, name, source, expected_errors);
+    }
 }
 
 /// Measure nested `getattr` arguments, including calls that retain builtin fallback typing.
@@ -816,6 +1294,7 @@ criterion_group!(
     enum_exhaustiveness,
     disabled_open_match_exhaustiveness_check,
     protocol_mismatch,
+    recursive_protocol,
     type_parameter_defaults,
     union_narrowing,
     isinstance_narrowing,
@@ -827,6 +1306,7 @@ criterion_group!(
     overloads,
     nested_generic_constructor,
     nested_nongeneric_constructor,
+    contextual_typing,
     nested_getattr,
     user_method_dispatch,
     builtin_method_dispatch,

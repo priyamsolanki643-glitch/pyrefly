@@ -13,6 +13,7 @@ use std::hash::Hash;
 use std::mem;
 use std::slice;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use dupe::Dupe;
 use parse_display::Display;
@@ -60,23 +61,24 @@ use crate::keywords::CallMetadata;
 use crate::keywords::CallWithMetadata;
 use crate::keywords::KwCall;
 use crate::known_class::KnownClass;
+use crate::known_function::KnownFunction;
 use crate::literal::Lit;
 use crate::literal::LitStyle;
 use crate::literal::Literal;
 use crate::module::ModuleType;
 use crate::named_ints::NamedInts;
-use crate::param_spec::ParamSpec;
 use crate::quantified::Quantified;
 use crate::quantified::QuantifiedAnchor;
+use crate::quantified::QuantifiedId;
 use crate::quantified::QuantifiedKind;
 use crate::quantified::QuantifiedOrigin;
-use crate::quantified::TypeVarLike;
 use crate::sentinel::Sentinel;
 use crate::series::SeriesSchema;
 use crate::shaped_array::IntTuple;
 use crate::simplify::unions;
 use crate::special_form::SpecialForm;
 use crate::stdlib::Stdlib;
+use crate::tparam_scope::TParamScope;
 use crate::tuple::Tuple;
 use crate::type_alias::TypeAliasData;
 use crate::type_level_dsl::ShapeDslDiagnostic;
@@ -86,7 +88,6 @@ use crate::type_ord::TypeOrd;
 use crate::type_ord::TypeOrdCtx;
 use crate::type_var::Restriction;
 use crate::type_var::TypeVar;
-use crate::type_var_tuple::TypeVarTuple;
 use crate::typed_dict::AnonymousTypedDictInner;
 
 /// An introduced synthetic variable to range over as yet unknown types.
@@ -153,16 +154,15 @@ impl TParams {
     pub fn empty_ref() -> &'static Self {
         &EMPTY_TPARAMS
     }
+
+    pub fn empty_arc() -> &'static Arc<Self> {
+        static EMPTY: LazyLock<Arc<TParams>> = LazyLock::new(|| Arc::new(TParams::default()));
+        &EMPTY
+    }
 }
 
-/// Implement `VisitMut` for `Arc<TParams>` as a no-op.
-///
-/// This is not technically correct, because TParams can contain types inside
-/// the bounds on `Quantified`, but we only use `VisitMut` to eliminate `Var`s,
-/// and we do not need to eliminate vars on tparams.
-///
-/// Without making this simplifying assumption we would not be able to use `Arc`
-/// to share the `TParams`.
+/// A no-op, because `TParams` contain no types: a `TypeEnv` holds the bounds and defaults of
+/// type parameters.
 impl VisitMut<Type> for Arc<TParams> {
     fn recurse_mut(&mut self, _: &mut dyn FnMut(&mut Type)) {}
 }
@@ -206,9 +206,7 @@ impl TParams {
         // Legacy references are resolved by name; quantified references below use identity.
         default.transform_types_in_type_variable_positions(&mut |ty| {
             let (name, kind) = match &*ty {
-                Type::TypeVar(t) => (t.name(env), QuantifiedKind::TypeVar),
-                Type::TypeVarTuple(t) => (t.name(env), QuantifiedKind::TypeVarTuple),
-                Type::ParamSpec(p) => (p.name(env), QuantifiedKind::ParamSpec),
+                Type::TypeVar(t) => (t.name(env), t.kind()),
                 _ => return,
             };
             *ty = match earlier(name) {
@@ -357,8 +355,11 @@ pub(crate) enum SpecializationKind {
     PartialMethod,
     /// A queryset, stored as a `Type::ClassType`.
     Queryset,
-    /// The primary key type of a target model.
-    TargetPkType,
+    /// A related manager built from its target model's default manager.
+    DefaultRelatedManager,
+    /// A many-to-many related manager built from its target model's default manager,
+    /// also carrying the target model's primary key type.
+    DefaultRelatedManagerWithPk,
     /// An effective base, stored as a `Type::ClassType`.
     EffectiveBase,
     /// The read, assignment and override types of a field.
@@ -374,9 +375,10 @@ pub(crate) enum SpecializationKind {
 impl SpecializationKind {
     fn len(self) -> usize {
         match self {
+            Self::DefaultRelatedManager => 0,
             Self::PartialMethod
             | Self::Queryset
-            | Self::TargetPkType
+            | Self::DefaultRelatedManagerWithPk
             | Self::EffectiveBase
             | Self::InstanceFields => 1,
             Self::Field | Self::DjangoExpression => 3,
@@ -395,7 +397,7 @@ impl Visit<Type> for TArgs {
         let (args, specialization) = inner.split();
         args.iter().for_each(|ty| ty.visit(f));
         match inner.specialization {
-            None => {}
+            None | Some(SpecializationKind::DefaultRelatedManager) => {}
             // A queryset or effective base must stay a class type, so only its contents are
             // visited.
             Some(SpecializationKind::Queryset | SpecializationKind::EffectiveBase) => {
@@ -403,7 +405,7 @@ impl Visit<Type> for TArgs {
             }
             Some(
                 SpecializationKind::PartialMethod
-                | SpecializationKind::TargetPkType
+                | SpecializationKind::DefaultRelatedManagerWithPk
                 | SpecializationKind::Field
                 | SpecializationKind::FileField
                 | SpecializationKind::InstanceFields
@@ -424,7 +426,7 @@ impl VisitMut<Type> for TArgs {
         let (args, specialization) = inner.types.split_at_mut(len);
         args.iter_mut().for_each(|ty| ty.visit_mut(f));
         match inner.specialization {
-            None => {}
+            None | Some(SpecializationKind::DefaultRelatedManager) => {}
             // A queryset or effective base must stay a class type, so only its contents are
             // visited.
             Some(SpecializationKind::Queryset | SpecializationKind::EffectiveBase) => {
@@ -432,7 +434,7 @@ impl VisitMut<Type> for TArgs {
             }
             Some(
                 SpecializationKind::PartialMethod
-                | SpecializationKind::TargetPkType
+                | SpecializationKind::DefaultRelatedManagerWithPk
                 | SpecializationKind::Field
                 | SpecializationKind::FileField
                 | SpecializationKind::InstanceFields
@@ -526,8 +528,15 @@ impl TArgs {
             (SpecializationKind::Queryset, [queryset]) => {
                 DjangoSpecialization::Queryset(class_type(queryset))
             }
-            (SpecializationKind::TargetPkType, [pk_type]) => {
-                DjangoSpecialization::TargetPkType(pk_type)
+            (SpecializationKind::DefaultRelatedManager, []) => {
+                DjangoSpecialization::DefaultRelatedManager {
+                    target_pk_type: None,
+                }
+            }
+            (SpecializationKind::DefaultRelatedManagerWithPk, [pk_type]) => {
+                DjangoSpecialization::DefaultRelatedManager {
+                    target_pk_type: Some(pk_type),
+                }
             }
             (SpecializationKind::EffectiveBase, [base]) => {
                 DjangoSpecialization::EffectiveBase(class_type(base))
@@ -655,11 +664,7 @@ impl TArgs {
                 let mut ty = substitution.substitute_into(ty.clone());
                 ty.transform_mut(&mut |x| {
                     if let Type::Union(u) = x {
-                        let mut merged = unions(mem::take(&mut u.members), env, &heap);
-                        if let Type::Union(merged_u) = &mut merged {
-                            merged_u.display_name.0 = u.display_name.0.take();
-                        }
-                        *x = merged;
+                        *x = u.map_members(|members| unions(members, env, &heap));
                     }
                 });
                 ty
@@ -677,20 +682,20 @@ impl TArgs {
         })))
     }
 
-    pub fn substitution_map(&self) -> SmallMap<&Quantified, &Type> {
-        let tparams = self.tparams();
-        let tys = self.as_slice();
-        tparams.iter().zip(tys.iter()).collect()
+    pub fn substitution_map(&self) -> SmallMap<QuantifiedId<'_>, &Type> {
+        self.iter_paired()
+            .map(|(param, arg)| (param.id(), arg))
+            .collect()
     }
 
     /// Resolve the declaration placeholders a constructor signature still contained when read.
     /// Arguments already specialized at that point must not be substituted a second time.
-    pub fn inferred_args_substitution(&self, before: &Self) -> SmallMap<&Quantified, &Type> {
+    pub fn inferred_args_substitution(&self, before: &Self) -> SmallMap<QuantifiedId<'_>, &Type> {
         self.iter_paired()
             .zip(before.as_slice())
             .filter_map(|((param, after), before)| {
-                (matches!(before, Type::Quantified(q) if &**q == param) && before != after)
-                    .then_some((param, after))
+                (matches!(before, Type::Quantified(q) if q == param) && before != after)
+                    .then_some((param.id(), after))
             })
             .collect()
     }
@@ -725,7 +730,7 @@ impl TArgs {
                 Some(receiver) => {
                     let mp = self.substitution_map();
                     ty.subst_mut_fn_with_receiver(
-                        &mut |q| mp.get(q).map(|t| (*t).clone()),
+                        &mut |q| mp.get(&q.id()).map(|t| (*t).clone()),
                         receiver,
                     );
                 }
@@ -740,14 +745,15 @@ impl TArgs {
     }
 }
 
-pub struct Substitution<'a>(SmallMap<&'a Quantified, &'a Type>);
+/// Replaces type parameters with types.
+pub struct Substitution<'a>(SmallMap<QuantifiedId<'a>, &'a Type>);
 
 impl<'a> Substitution<'a> {
     /// Builds a substitution for a prefix of `tparams` by pairing `args` with the first
     /// `args.len()` parameters.
     pub fn for_prefix(tparams: &'a TParams, args: &'a [Type]) -> Self {
         assert!(args.len() <= tparams.len());
-        Self(tparams.iter().zip(args).collect())
+        Self(tparams.iter().map(Quantified::id).zip(args).collect())
     }
 
     pub(crate) fn substitute_into_mut(&self, ty: &mut Type) {
@@ -821,6 +827,17 @@ pub enum CalleeKind {
     Callable,
     Function(FunctionKind),
     Class(ClassKind),
+}
+
+impl CalleeKind {
+    /// Whether this is `dataclasses.field` or the `dataclasses.Field` class.
+    pub fn is_dataclasses_field(&self) -> bool {
+        match self {
+            Self::Function(kind) => kind.is(KnownFunction::DataclassesField),
+            Self::Class(kind) => *kind == ClassKind::DataclassField,
+            Self::Callable => false,
+        }
+    }
 }
 
 /// A raw callable signature and the scope in which it is used.
@@ -1127,11 +1144,75 @@ pub enum SuperObj {
     Class(ClassType, SuperReceiver),
 }
 
+/// Records that a union was written with a named type alias, so it can be displayed by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnionDisplay {
+    pub name: (ModuleName, Name),
+    alias_members: Arc<[Type]>,
+}
+
+impl UnionDisplay {
+    /// The members of `members` that are not in the alias, or `None` if `members` no longer
+    /// contains every member of the alias.
+    pub fn extras<'a>(&self, members: &'a [Type]) -> Option<Vec<&'a Type>> {
+        // Fast path for a union that is exactly the alias, the common case.
+        if *self.alias_members == *members {
+            return Some(Vec::new());
+        }
+        if !self.alias_members.iter().all(|m| members.contains(m)) {
+            return None;
+        }
+        Some(
+            members
+                .iter()
+                .filter(|m| !self.alias_members.contains(m))
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[derive(Visit, VisitMut, TypeEq, TypeOrd)]
 pub struct Union {
     pub members: Vec<Type>,
-    pub display_name: IdentityIgnored<Option<(ModuleName, Name)>>,
+    display: IdentityIgnored<Option<UnionDisplay>>,
+}
+
+impl Union {
+    pub fn new(members: Vec<Type>) -> Self {
+        Self::with_display(members, None)
+    }
+
+    pub fn with_display(members: Vec<Type>, display: Option<UnionDisplay>) -> Self {
+        Self {
+            members,
+            display: IdentityIgnored(display),
+        }
+    }
+
+    pub fn display(&self) -> Option<&UnionDisplay> {
+        self.display.as_ref()
+    }
+
+    /// Record that this union is the type alias `name`, or clear its alias if `name` is `None`.
+    pub fn set_alias(&mut self, name: Option<(ModuleName, Name)>) {
+        self.display.0 = name.map(|name| UnionDisplay {
+            name,
+            alias_members: self.members.as_slice().into(),
+        });
+    }
+
+    /// Rebuild the union with `f`, keeping its alias.
+    pub fn map_members(&mut self, f: impl FnOnce(Vec<Type>) -> Type) -> Type {
+        let display = self.display.0.take();
+        let mut result = f(mem::take(&mut self.members));
+        if let Type::Union(union) = &mut result
+            && let Some(display) = display
+        {
+            union.display.0 = Some(display);
+        }
+        result
+    }
 }
 
 // Note: The fact that Literal and LiteralString are at the front is important for
@@ -1221,13 +1302,13 @@ pub enum Type {
     Forall(Box<Forall<Forallable>>),
     Var(Var),
     /// The type of a value which is annotated with a type var.
-    Quantified(Box<Quantified>),
+    Quantified(Quantified),
     /// The type of type var _value_ itself, after it has been bound to a function or a class.
-    /// This is equivalent to Type::TypeVar/ParamSpec/TypeVarTuple as a value, but when used
+    /// This is equivalent to Type::TypeVar as a value, but when used
     /// in a type annotation, it becomes Type::Quantified.
-    QuantifiedValue(Box<Quantified>),
+    QuantifiedValue(Quantified),
     /// When we unpack a Type::Quantified TypeVarTuple, this is what we get
-    ElementOfTypeVarTuple(Box<Quantified>),
+    ElementOfTypeVarTuple(Quantified),
     TypeGuard(Box<Type>),
     TypeIs(Box<Type>),
     /// Used for special form `Annotated[T, ...]`.
@@ -1239,23 +1320,21 @@ pub enum Type {
     LiteralAlias(Box<Type>),
     Unpack(Box<Type>, UnpackKind),
     TypeVar(TypeVar),
-    ParamSpec(ParamSpec),
-    TypeVarTuple(TypeVarTuple),
     SpecialForm(SpecialForm),
     Concatenate(Box<[PrefixParam]>, Box<Type>),
     ParamSpecValue(ParamList),
     /// The type of a value which is annotated with `P.args`.
-    Args(Box<Quantified>),
+    Args(Quantified),
     /// The type of a value which is annotated with `P.kwargs`.
-    Kwargs(Box<Quantified>),
+    Kwargs(Quantified),
     /// The type of the _value_ `P.args`.
     /// This is equivalent to `typing.ParamSpecArgs`, but when used in a type annotation it
     /// becomes Type::Args.
-    ArgsValue(Box<Quantified>),
+    ArgsValue(Quantified),
     /// The type of the _value_ `P.kwargs`.
     /// This is equivalent to `typing.ParamSpecKwargs`, but when used in a type annotation it
     /// becomes Type::Kwargs.
-    KwargsValue(Box<Quantified>),
+    KwargsValue(Quantified),
     /// Used to represent a type that has a value representation, e.g. a class
     Type(Box<Type>),
     /// TypeForm[T] — a type form object (PEP 747).
@@ -1350,8 +1429,6 @@ impl Visit for Type {
             Type::Unpack(x, _) => x.visit(f),
             Type::TypeVar(x) => x.visit(f),
             Type::Sentinel(x) => x.visit(f),
-            Type::ParamSpec(x) => x.visit(f),
-            Type::TypeVarTuple(x) => x.visit(f),
             Type::SpecialForm(x) => x.visit(f),
             Type::Concatenate(prefix, pspec) => {
                 prefix.visit(f);
@@ -1414,8 +1491,6 @@ impl VisitMut for Type {
             Type::Unpack(x, _) => x.visit_mut(f),
             Type::TypeVar(x) => x.visit_mut(f),
             Type::Sentinel(x) => x.visit_mut(f),
-            Type::ParamSpec(x) => x.visit_mut(f),
-            Type::TypeVarTuple(x) => x.visit_mut(f),
             Type::SpecialForm(x) => x.visit_mut(f),
             Type::Concatenate(prefix, pspec) => {
                 prefix.visit_mut(f);
@@ -1667,6 +1742,12 @@ impl Type {
                 for (signature, _) in ty.toplevel_callable_signatures() {
                     signature.visit(&mut |child| walk(child, style, found));
                 }
+            } else if let Type::Literal(lit) = ty
+                && let Lit::Enum(member) = &lit.value
+            {
+                // An enum member's type is its literal, so an unknown value, such as `...` in a
+                // stub, does not make the member's type unknown.
+                member.class.visit(&mut |child| walk(child, style, found));
             } else {
                 ty.recurse(&mut |child| walk(child, style, found));
             }
@@ -1699,8 +1780,8 @@ impl Type {
 
     pub fn is_kind_type_var_tuple(&self) -> bool {
         match self {
-            Type::TypeVarTuple(_) => true,
-            Type::Quantified(q) if q.is_type_var_tuple() => true,
+            Type::TypeVar(t) => t.kind() == QuantifiedKind::TypeVarTuple,
+            Type::Quantified(q) => q.is_type_var_tuple(),
             _ => false,
         }
     }
@@ -1709,14 +1790,7 @@ impl Type {
     /// in-scope legacy type variables in functions and classes are replaced with Quantified, so
     /// this type only appears in cases like a TypeVar definition or an out-of-scope type variable.
     pub fn is_raw_legacy_type_variable(&self) -> bool {
-        matches!(
-            TypeVariable::new(self),
-            Some(
-                TypeVariable::LegacyTypeVar(_)
-                    | TypeVariable::LegacyTypeVarTuple(_)
-                    | TypeVariable::LegacyParamSpec(_)
-            )
-        )
+        matches!(self, Type::TypeVar(_))
     }
 
     fn recurse_type_variable_positions<'a>(&'a self, f: &mut dyn FnMut(&'a Type)) {
@@ -1854,57 +1928,65 @@ impl Type {
         }
     }
 
-    /// Visit immediate children, threading enclosing type parameter binders into the visitor.
-    pub fn recurse_with_type_parameter_scopes_mut(
+    /// Visits the immediate children of this type, with the type parameters that are in scope there.
+    #[inline]
+    pub fn recurse_in_scope_mut(
         &mut self,
-        in_scope: &mut Vec<Quantified>,
-        f: &mut dyn FnMut(&mut Type, &mut Vec<Quantified>),
+        scope: &TParamScope,
+        f: &mut impl FnMut(&mut Type, &TParamScope),
     ) {
-        fn recurse_forall<T: VisitMut<Type>>(
-            forall: &mut Forall<T>,
-            in_scope: &mut Vec<Quantified>,
-            f: &mut dyn FnMut(&mut Type, &mut Vec<Quantified>),
-        ) {
-            let old_len = in_scope.len();
-            in_scope.extend(forall.tparams.iter().cloned());
-            // Match `VisitMut` for `Arc<TParams>`: do not mutate bounds/defaults or clone the Arc.
-            forall.body.visit_mut(&mut |ty| f(ty, in_scope));
-            in_scope.truncate(old_len);
-        }
-
         fn recurse_overload(
             overload: &mut Overload,
-            in_scope: &mut Vec<Quantified>,
-            f: &mut dyn FnMut(&mut Type, &mut Vec<Quantified>),
+            scope: &TParamScope,
+            f: &mut dyn FnMut(&mut Type, &TParamScope),
         ) {
             for signature in &mut overload.signatures {
                 match signature {
                     OverloadType::Function(function) => {
-                        function.visit_mut(&mut |ty| f(ty, in_scope));
+                        function.visit_mut(&mut |ty| f(ty, scope));
                     }
-                    OverloadType::Forall(forall) => recurse_forall(forall, in_scope, f),
+                    OverloadType::Forall(forall) => {
+                        scope.visit_mut_within(&mut forall.tparams, &mut forall.body, f);
+                    }
                 }
             }
-            overload.metadata.visit_mut(&mut |ty| f(ty, in_scope));
+            overload.metadata.visit_mut(&mut |ty| f(ty, scope));
         }
 
         match self {
-            Type::Forall(forall) => recurse_forall(forall, in_scope, f),
-            Type::Overload(overload) => recurse_overload(overload, in_scope, f),
+            Type::Forall(forall) => {
+                scope.visit_mut_within(&mut forall.tparams, &mut forall.body, f);
+            }
+            Type::Overload(overload) => recurse_overload(overload, scope, f),
             Type::BoundMethod(method) => {
-                f(&mut method.obj, in_scope);
+                f(&mut method.obj, scope);
                 match &mut method.func {
                     BoundMethodType::Function(function) => {
-                        function.visit_mut(&mut |ty| f(ty, in_scope));
+                        function.visit_mut(&mut |ty| f(ty, scope));
                     }
-                    BoundMethodType::Forall(forall) => recurse_forall(forall, in_scope, f),
-                    BoundMethodType::Overload(overload) => recurse_overload(overload, in_scope, f),
+                    BoundMethodType::Forall(forall) => {
+                        scope.visit_mut_within(&mut forall.tparams, &mut forall.body, f);
+                    }
+                    BoundMethodType::Overload(overload) => recurse_overload(overload, scope, f),
                 }
             }
-            Type::TypeLevelDslCall(call) => {
-                call.subst_parts_mut(in_scope, &mut |ty, in_scope| f(ty, in_scope));
+            Type::TypeLevelDslCall(call) => call.subst_parts_mut(scope, f),
+            _ => self.recurse_mut(&mut |ty| f(ty, scope)),
+        }
+    }
+
+    /// Like `recurse_in_scope_mut`, but visits only the positions that
+    /// `recurse_type_variable_positions` visits.
+    pub fn recurse_with_type_parameter_scopes_mut(
+        &mut self,
+        scope: &TParamScope,
+        f: &mut dyn FnMut(&mut Type, &TParamScope),
+    ) {
+        match self {
+            Type::ClassType(_) | Type::SelfType(_) | Type::Literal(_) => {
+                self.recurse_type_variable_positions_mut(&mut |ty| f(ty, scope))
             }
-            _ => self.recurse_type_variable_positions_mut(&mut |inside| f(inside, in_scope)),
+            _ => self.recurse_in_scope_mut(scope, &mut |ty, scope| f(ty, scope)),
         }
     }
 
@@ -1916,7 +1998,7 @@ impl Type {
             in_scope: &mut Vec<&'a Quantified>,
         ) {
             if let Type::Quantified(q) = ty {
-                if !in_scope.contains(&q.as_ref()) {
+                if !in_scope.contains(&q) {
                     f(q);
                 }
                 return;
@@ -1927,6 +2009,28 @@ impl Type {
         }
 
         visit(self, f, &mut Vec::new());
+    }
+
+    /// The class that every value of this type is an instance of. For example, `Literal[1]` is
+    /// converted to `int`, and a type variable, such as `Self`, to the class that bounds it. `None`
+    /// is returned for a type that is not described by one class, and for a tuple, because its
+    /// class only has the union of the element types.
+    pub fn general_class_type<'a, E: TypeEnv + ?Sized>(
+        &'a self,
+        env: &'a E,
+    ) -> Option<Cow<'a, ClassType>> {
+        match self {
+            Type::ClassType(cls) | Type::SelfType(cls) => Some(Cow::Borrowed(cls)),
+            Type::Literal(lit) => Some(Cow::Borrowed(lit.value.general_class_type(env.stdlib()))),
+            Type::LiteralString(_) => Some(Cow::Borrowed(env.stdlib().str())),
+            Type::None => Some(Cow::Borrowed(env.stdlib().none_type())),
+            Type::Quantified(q) => match q.restriction(env) {
+                Cow::Borrowed(Restriction::Bound(Type::ClassType(cls))) => Some(Cow::Borrowed(cls)),
+                Cow::Owned(Restriction::Bound(Type::ClassType(cls))) => Some(Cow::Owned(cls)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     pub fn collect_quantifieds<'a>(&'a self, acc: &mut SmallSet<&'a Quantified>) {
@@ -1940,15 +2044,7 @@ impl Type {
     /// unresolved reference to a legacy type variable.
     pub fn contains_type_variable(&self) -> bool {
         let mut seen = false;
-        let mut f = |t| {
-            seen |= matches!(
-                t,
-                TypeVariable::Quantified(_)
-                    | TypeVariable::LegacyTypeVar(_)
-                    | TypeVariable::LegacyTypeVarTuple(_)
-                    | TypeVariable::LegacyParamSpec(_)
-            )
-        };
+        let mut f = |t| seen |= matches!(t, TypeVariable::Quantified(_) | TypeVariable::Legacy(_));
         self.visit_type_variables(&mut f);
         seen
     }
@@ -1958,13 +2054,9 @@ impl Type {
     /// references only appear in cases like a TypeVar definition or an out-of-scope type variable.
     pub fn collect_raw_legacy_type_variables(&self, acc: &mut Vec<Name>, env: &dyn TypeEnv) {
         let mut f = |t| {
-            let name = match t {
-                TypeVariable::LegacyTypeVar(t) => t.name(env),
-                TypeVariable::LegacyTypeVarTuple(t) => t.name(env),
-                TypeVariable::LegacyParamSpec(p) => p.name(env),
-                _ => return,
-            };
-            acc.push(name.clone());
+            if let TypeVariable::Legacy(t) = t {
+                acc.push(t.name(env).clone());
+            }
         };
         self.visit_type_variables(&mut f)
     }
@@ -2015,11 +2107,9 @@ impl Type {
 
     pub fn is_kind_param_spec(&self) -> bool {
         match self {
-            Type::Ellipsis
-            | Type::ParamSpec(_)
-            | Type::ParamSpecValue(_)
-            | Type::Concatenate(_, _) => true,
-            Type::Quantified(q) if q.is_param_spec() => true,
+            Type::Ellipsis | Type::ParamSpecValue(_) | Type::Concatenate(_, _) => true,
+            Type::TypeVar(t) => t.kind() == QuantifiedKind::ParamSpec,
+            Type::Quantified(q) => q.is_param_spec(),
             _ => false,
         }
     }
@@ -2065,42 +2155,37 @@ impl Type {
             ty: &mut Type,
             mp: &mut dyn FnMut(&Quantified) -> Option<Type>,
             receiver: Option<&Type>,
-            shadowed: &mut Vec<Quantified>,
+            scope: &TParamScope,
         ) {
             match ty {
-                Type::SelfType(_) if let Some(receiver) = receiver => *ty = receiver.clone(),
+                Type::SelfType(_) if let Some(receiver) = receiver => {
+                    *ty = receiver.clone();
+                    scope.place(ty);
+                }
                 Type::Quantified(x) => {
-                    if !shadowed.contains(x)
+                    if !scope.declares(x)
                         && let Some(w) = mp(x)
                     {
                         *ty = w;
+                        scope.place(ty);
                     } else if let Some(receiver) = receiver {
                         // Keep the existing Self rules for a declaration's bounds and defaults.
                         ty.subst_self_type_mut(receiver);
                     }
                 }
-                Type::Forall(forall) => {
-                    let old_len = shadowed.len();
-                    shadowed.extend(forall.tparams.iter().cloned());
-                    ty.recurse_mut(&mut |x| f(x, mp, receiver, shadowed));
-                    shadowed.truncate(old_len);
-                }
-                Type::TypeLevelDslCall(call) => {
-                    call.subst_parts_mut(shadowed, &mut |x, shadowed| f(x, mp, receiver, shadowed));
-                }
-                _ => ty.recurse_mut(&mut |x| f(x, mp, receiver, shadowed)),
+                _ => ty.recurse_in_scope_mut(scope, &mut |x, scope| f(x, mp, receiver, scope)),
             }
         }
-        f(self, mp, receiver, &mut Vec::new());
+        f(self, mp, receiver, &TParamScope::empty());
     }
 
-    pub fn subst_mut(&mut self, mp: &SmallMap<&Quantified, &Type>) {
+    pub fn subst_mut(&mut self, mp: &SmallMap<QuantifiedId<'_>, &Type>) {
         if !mp.is_empty() {
-            self.subst_mut_fn(&mut |x| mp.get(x).map(|t| (*t).clone()));
+            self.subst_mut_fn(&mut |x| mp.get(&x.id()).map(|t| (*t).clone()));
         }
     }
 
-    pub fn subst(mut self, mp: &SmallMap<&Quantified, &Type>) -> Self {
+    pub fn subst(mut self, mp: &SmallMap<QuantifiedId<'_>, &Type>) -> Self {
         self.subst_mut(mp);
         self
     }
@@ -2818,13 +2903,11 @@ impl Type {
         }
     }
 
-    /// The legacy type variable that this type refers to, if it is a `TypeVar`, `ParamSpec`, or
-    /// `TypeVarTuple` that has not been resolved to a `Quantified`.
-    pub fn as_type_var_like(&self) -> Option<&dyn TypeVarLike> {
+    /// The legacy type variable that this type refers to, if it has not been resolved to a
+    /// `Quantified`.
+    pub fn as_type_var(&self) -> Option<&TypeVar> {
         match self {
             Type::TypeVar(t) => Some(t),
-            Type::ParamSpec(p) => Some(p),
-            Type::TypeVarTuple(t) => Some(t),
             _ => None,
         }
     }
@@ -2837,8 +2920,6 @@ impl Type {
             Type::ClassType(c) => Some(c.qname(env)),
             Type::PartialTypedDict(c) => Some(c.qname(env)),
             Type::TypeVar(t) => Some(t.qname(env)),
-            Type::TypeVarTuple(t) => Some(t.qname(env)),
-            Type::ParamSpec(t) => Some(t.qname(env)),
             Type::SelfType(cls) => Some(cls.qname(env)),
             Type::Literal(lit) if let Lit::Enum(e) = &lit.value => Some(e.class.qname(env)),
             // A sentinel's declaration names the variable it is assigned to.
@@ -2960,8 +3041,6 @@ impl Type {
             | Type::LiteralAlias(_)
             | Type::Unpack(..)
             | Type::TypeVar(_)
-            | Type::ParamSpec(_)
-            | Type::TypeVarTuple(_)
             | Type::Concatenate(_, _)
             | Type::ParamSpecValue(_)
             | Type::Args(_)
@@ -3004,7 +3083,7 @@ impl Type {
         }
         if let Type::ClassType(cls) = self {
             for (tparam, targ) in cls.targs_mut().iter_paired_mut() {
-                match tparam.restriction(env) {
+                match &*tparam.restriction(env) {
                     Restriction::Bound(bound) => {
                         let original = targ.clone();
                         targ.materialize_mut(env);
@@ -3046,10 +3125,7 @@ impl Type {
 
     /// Creates a union from the provided types without simplifying
     pub fn union(members: Vec<Type>) -> Self {
-        Type::Union(Box::new(Union {
-            members,
-            display_name: IdentityIgnored(None),
-        }))
+        Type::Union(Box::new(Union::new(members)))
     }
 
     /// Returns `true` if this type is an explicit type variable — i.e., a `Quantified` or
@@ -3057,7 +3133,9 @@ impl Type {
     pub fn is_explicit_type_variable(&self) -> bool {
         match self {
             Type::Quantified(q) => q.is_type_var(),
-            Type::TypeVar(_) => true,
+            Type::TypeVar(t) => {
+                matches!(t.kind(), QuantifiedKind::TypeVar | QuantifiedKind::IntVar)
+            }
             _ => false,
         }
     }
@@ -3074,12 +3152,8 @@ impl Type {
 enum TypeVariable<'a> {
     /// A function or class type parameter created from a reference to an in-scope legacy or scoped type variable
     Quantified(&'a Quantified),
-    /// A legacy typing.TypeVar appearing in a position where it is not resolved to an in-scope type variable
-    LegacyTypeVar(&'a TypeVar),
-    /// A legacy typing.TypeVarTuple appearing in a position where it is not resolved to an in-scope type variable
-    LegacyTypeVarTuple(&'a TypeVarTuple),
-    /// A legacy typing.ParamSpec appearing in a position where it is not resolved to an in-scope type variable
-    LegacyParamSpec(&'a ParamSpec),
+    /// A legacy type variable appearing in a position where it is not resolved to an in-scope type variable
+    Legacy(&'a TypeVar),
     /// A placeholder type that may have been instantiated from a Quantified
     Var(Var),
 }
@@ -3088,9 +3162,7 @@ impl<'a> TypeVariable<'a> {
     fn new(ty: &'a Type) -> Option<Self> {
         match ty {
             Type::Quantified(q) => Some(Self::Quantified(q)),
-            Type::TypeVar(t) => Some(Self::LegacyTypeVar(t)),
-            Type::TypeVarTuple(t) => Some(Self::LegacyTypeVarTuple(t)),
-            Type::ParamSpec(p) => Some(Self::LegacyParamSpec(p)),
+            Type::TypeVar(t) => Some(Self::Legacy(t)),
             Type::Var(v) => Some(Self::Var(*v)),
             _ => None,
         }
@@ -3120,7 +3192,6 @@ mod tests {
     use crate::function::FuncMetadata;
     use crate::function::Function;
     use crate::function::FunctionKind;
-    use crate::identity::IdentityIgnored;
     use crate::lit_int::LitInt;
     use crate::literal::Lit;
     use crate::literal::LitStyle;
@@ -3168,7 +3239,7 @@ mod tests {
         Function {
             signature: Callable::list(ParamList::new(Vec::new()), ret),
             metadata: FuncMetadata {
-                kind: FunctionKind::Overload,
+                kind: FunctionKind::Lambda(ModuleName::from_str("test")),
                 flags: FuncFlags::default(),
             },
         }
@@ -3216,7 +3287,7 @@ mod tests {
                 TArgs::new(tparams.dupe(), vec![arg]),
             )
         };
-        let t = Type::Quantified(Box::new(t.clone()));
+        let t = Type::Quantified(t.clone());
         let plain = class_type("Bar", t.clone());
         let specialized = plain.clone().with_django_base(class_type("Baz", t.clone()));
         assert_eq!(specialized.targs().as_slice(), plain.targs().as_slice());
@@ -3254,6 +3325,38 @@ mod tests {
         ));
         let rebuilt = ClassType::new(field.class_object().dupe(), field.targs().clone());
         assert_eq!(rebuilt.targs(), &TArgs::default());
+
+        let related = ClassType::new(
+            env.generic_class(
+                "django.db.models.fields.related_descriptors",
+                "RelatedManager",
+                TParams::new(vec![test_quantified("foo", "T")]),
+            ),
+            TArgs::new(tparams.dupe(), vec![t.clone()]),
+        );
+        let default_related = related.clone().with_django_default_related_manager(None);
+        assert_eq!(default_related.targs().as_slice(), [t]);
+        assert!(related < default_related);
+        assert!(matches!(
+            default_related.django_specialization(),
+            Some(DjangoSpecialization::DefaultRelatedManager {
+                target_pk_type: None
+            })
+        ));
+        let substituted_related = default_related.substitute_with(&none.substitution(), env);
+        assert_eq!(substituted_related.targs().as_slice(), [Type::None]);
+        assert!(matches!(
+            substituted_related.django_specialization(),
+            Some(DjangoSpecialization::DefaultRelatedManager {
+                target_pk_type: None
+            })
+        ));
+        let stripped = ClassType::new(
+            substituted_related.class_object().dupe(),
+            substituted_related.targs().clone(),
+        );
+        assert!(stripped.django_specialization().is_none());
+        assert_eq!(stripped.targs(), &none);
     }
 
     #[test]
@@ -3330,60 +3433,72 @@ mod tests {
         let q = test_quantified("test.forall", "T");
         let nested = Forallable::Callable(Callable::list(
             ParamList::new(Vec::new()),
-            Type::Quantified(Box::new(q.clone())),
+            Type::Quantified(q.clone()),
         ))
         .forall(Arc::new(TParams::new(vec![q.clone()])));
-        let mixed = Type::concrete_tuple(vec![Type::Quantified(Box::new(q.clone())), nested]);
+        let mixed = Type::concrete_tuple(vec![Type::Quantified(q.clone()), nested]);
         assert_eq!(free_quantifieds(&mixed), vec![q.clone()]);
 
         let overload = Type::Overload(Overload {
             signatures: vec1![
                 OverloadType::Forall(Forall {
                     tparams: Arc::new(TParams::new(vec![q.clone()])),
-                    body: test_function(Type::Quantified(Box::new(q.clone()))),
+                    body: test_function(Type::Quantified(q.clone())),
                 }),
-                OverloadType::Function(test_function(Type::Quantified(Box::new(q.clone())))),
+                OverloadType::Function(test_function(Type::Quantified(q.clone()))),
             ],
             metadata: Box::new(FuncMetadata {
-                kind: FunctionKind::Overload,
+                kind: FunctionKind::Lambda(ModuleName::from_str("test")),
                 flags: FuncFlags::default(),
             }),
         });
         assert_eq!(free_quantifieds(&overload), vec![q.clone()]);
 
         let bound_method = Type::BoundMethod(Box::new(BoundMethod {
-            obj: Type::Quantified(Box::new(q.clone())),
+            obj: Type::Quantified(q.clone()),
             func: BoundMethodType::Forall(Forall {
                 tparams: Arc::new(TParams::new(vec![q.clone()])),
-                body: test_function(Type::Quantified(Box::new(q.clone()))),
+                body: test_function(Type::Quantified(q.clone())),
             }),
         }));
         assert_eq!(free_quantifieds(&bound_method), vec![q.clone()]);
 
         let map = Type::TypeLevelDslCall(Box::new(TypeLevelDslCall::map_int_tuples(
-            TypeLambda::new(q.clone(), Type::Quantified(Box::new(q.clone()))),
-            Type::Quantified(Box::new(q.clone())),
+            TypeLambda::new(q.clone(), Type::Quantified(q.clone())),
+            Type::Quantified(q.clone()),
         )));
         assert_eq!(free_quantifieds(&map), vec![q]);
     }
 
-    /// `display_name` is presentation-only, so two unions with identical members
-    /// but different names must agree across `Eq`, `Ord`, and `TypeEq`.
+    /// Union display metadata is presentation-only, so two unions with identical members
+    /// but different displays must agree across `Eq`, `Ord`, and `TypeEq`.
     #[test]
     fn test_union_display_name_ignored_by_comparisons() {
         let members = vec![Type::None, Type::LiteralString(LitStyle::Implicit)];
-        let named = Union {
-            members: members.clone(),
-            display_name: IdentityIgnored(Some((ModuleName::builtins(), Name::new_static("TA")))),
-        };
-        let anonymous = Union {
-            members,
-            display_name: IdentityIgnored(None),
-        };
+        let mut named = Union::new(members.clone());
+        named.set_alias(Some((ModuleName::builtins(), Name::new_static("TA"))));
+        let anonymous = Union::new(members);
 
         assert_eq!(named, anonymous);
         assert_eq!(named.cmp(&anonymous), Ordering::Equal);
         assert!(named.type_eq(&anonymous, &mut TypeEqCtx::default()));
+    }
+
+    #[test]
+    fn test_union_display_extras() {
+        let mut alias = Union::new(vec![Type::None, Type::LiteralString(LitStyle::Implicit)]);
+        alias.set_alias(Some((ModuleName::unknown(), Name::new_static("Alias"))));
+        let display = alias.display().unwrap();
+
+        let members = [
+            Type::Ellipsis,
+            Type::LiteralString(LitStyle::Implicit),
+            Type::None,
+        ];
+        assert_eq!(display.extras(&members), Some(vec![&Type::Ellipsis]));
+        assert_eq!(display.extras(&members[1..]), Some(vec![]));
+        // The alias is no longer covered once one of its members is gone.
+        assert_eq!(display.extras(&members[..2]), None);
     }
 
     #[test]

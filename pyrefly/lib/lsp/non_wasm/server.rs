@@ -302,6 +302,7 @@ use crate::error::baseline::BaselineWrite;
 use crate::error::baseline::StaleRowScope;
 use crate::error::baseline::write_baseline_file;
 use crate::error::collector::CollectedDiagnostic;
+use crate::error::collector::CollectedErrors;
 use crate::error::error::Error;
 use crate::error::error::lsp_severity;
 use crate::lsp::module_helpers::to_real_path;
@@ -1296,6 +1297,9 @@ pub(crate) struct Server {
     /// Whether to include comment section folding ranges (FoldingRangeKind::Region).
     /// Defaults to false.
     comment_folding_ranges: bool,
+    /// URI schemes whose text documents are parsed as IPython, from
+    /// `initializationOptions.ipythonUriSchemes`.
+    ipython_uri_schemes: Vec<String>,
     /// During a recheck with a committable transaction, we stream diagnostics to the client
     /// as files are validated. This field tracks the snapshot of open files that are
     /// eligible for streaming.
@@ -2332,7 +2336,12 @@ impl Server {
                 if self.uris_pending_close.lock().contains_key(uri.path()) {
                     telemetry_event.cancel_reason = Some(TelemetryCancelReason::PendingClose);
                 } else {
-                    let contents = Arc::new(LspFile::from_source(text, language_id.into()));
+                    let is_ipython = self
+                        .ipython_uri_schemes
+                        .iter()
+                        .any(|scheme| scheme == uri.scheme());
+                    let contents =
+                        Arc::new(LspFile::from_source(text, language_id.into(), is_ipython));
                     self.did_open(
                         ide_transaction_manager,
                         telemetry,
@@ -2739,7 +2748,7 @@ impl Server {
                             let response = match self
                                 .prepare_rename(&transaction, params.text_document_position_params)
                             {
-                                Ok(Ok(range)) => new_response(x.id, Ok(Some(range))),
+                                Ok(Ok((range, _))) => new_response(x.id, Ok(Some(range))),
                                 Ok(Err(RenameRefusal::NotRenamable)) => {
                                     new_response(x.id, Ok(None::<()>))
                                 }
@@ -2762,11 +2771,12 @@ impl Server {
                                 &transaction,
                                 params.text_document_position_params.clone(),
                             ) {
-                                Ok(Ok(_range)) => {
+                                Ok(Ok((_, import_behavior))) => {
                                     if let Err((reason, responder)) = self.rename(
                                         responder,
                                         &transaction,
                                         params,
+                                        import_behavior,
                                         telemetry_event.activity_key.clone(),
                                     ) {
                                         responder.ok(None::<()>);
@@ -3247,6 +3257,16 @@ impl Server {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        let ipython_uri_schemes = initialize_params
+            .initialization_options
+            .as_ref()
+            .and_then(|opts| opts.get("ipythonUriSchemes"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|scheme| scheme.as_str().map(str::to_owned))
+            .collect();
+
         let type_error_display_status_version = negotiate_type_error_display_status_version(
             initialize_params.initialization_options.as_ref(),
         );
@@ -3314,6 +3334,7 @@ impl Server {
             agent_session_id,
             agent_invocation_id,
             comment_folding_ranges,
+            ipython_uri_schemes,
             currently_streaming_diagnostics_for_handles: RwLock::new(None),
             diagnostic_markdown_support,
             type_error_display_status_version,
@@ -3755,7 +3776,7 @@ impl Server {
             }
         }
         let errors = transaction.get_errors(handles);
-        let mut unused = Vec::new();
+        let mut unused = CollectedErrors::default();
         let (normal_errors, baseline_errors) =
             errors.collect_lsp_error_refs_with_baselines(&mut unused);
         for e in normal_errors {
@@ -6165,6 +6186,7 @@ impl Server {
         responder: Responder,
         transaction: &Transaction<'a>,
         params: RenameParams,
+        import_behavior: ImportBehavior,
         activity_key: Option<ActivityKey>,
     ) -> Result<(), (EmptyResponseReason, Responder)> {
         let uri = &params.text_document_position_params.text_document.uri;
@@ -6181,11 +6203,14 @@ impl Server {
                 uri: uri.clone(),
                 position: params.text_document_position_params.position,
                 find_preference: FindPreference {
-                    import_behavior: ImportBehavior::StopAtRenamedImports,
+                    import_behavior,
                     resolve_call_dunders: false,
                     ..Default::default()
                 },
-                options: ReferenceOptions::textual_only(true),
+                options: ReferenceOptions {
+                    alias_imports: true,
+                    ..ReferenceOptions::textual_only(true)
+                },
                 activity_key,
                 kind: ReferenceTaskKind::Interactive,
             },
@@ -6196,7 +6221,12 @@ impl Server {
                         uri,
                         ranges.into_map(|range| TextEdit {
                             range,
-                            new_text: new_name.clone(),
+                            // An empty range is the place for an alias in an import.
+                            new_text: if range.start == range.end {
+                                format!(" as {new_name}")
+                            } else {
+                                new_name.clone()
+                            },
                         }),
                     );
                 }
@@ -6212,7 +6242,8 @@ impl Server {
         &self,
         transaction: &Transaction<'_>,
         params: TextDocumentPositionParams,
-    ) -> Result<Result<PrepareRenameResult, RenameRefusal>, EmptyResponseReason> {
+    ) -> Result<Result<(PrepareRenameResult, ImportBehavior), RenameRefusal>, EmptyResponseReason>
+    {
         let uri = &params.text_document.uri;
         let handle = self.make_handle_if_enabled(uri, Some(RenameRequest::METHOD.as_str()))?;
         let info = transaction
@@ -6221,7 +6252,12 @@ impl Server {
         let position = self.from_lsp_position(uri, &info, params.position);
         Ok(transaction
             .prepare_rename(&handle, position)
-            .map(|range| PrepareRenameResult::Range(info.to_lsp_range(range))))
+            .map(|(range, import_behavior)| {
+                (
+                    PrepareRenameResult::Range(info.to_lsp_range(range)),
+                    import_behavior,
+                )
+            }))
     }
 
     fn signature_help(
@@ -6939,7 +6975,7 @@ impl Server {
         let mut items = Vec::new();
         let open_files = self.open_files.read();
         let errors = transaction.get_errors(once(&handle));
-        let mut unused = Vec::new();
+        let mut unused = CollectedErrors::default();
         let (normal_errors, baseline_errors) =
             errors.collect_lsp_error_refs_with_baselines(&mut unused);
         for e in normal_errors {

@@ -37,9 +37,9 @@ use pyrefly_types::callable::Params;
 use pyrefly_types::display::TypeDisplayContext;
 use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::function::Function;
-use pyrefly_types::function::FunctionKind;
 use pyrefly_types::function::UnresolvedImports;
 use pyrefly_types::known_class::KnownClass;
+use pyrefly_types::known_function::KnownFunction;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::tuple::Tuple;
@@ -61,8 +61,7 @@ use starlark_map::small_set::SmallSet;
 use vec1::Vec1;
 
 use crate::alt::answers::LookupAnswer;
-use crate::alt::answers::OverloadTrace;
-use crate::alt::answers::TraceReceiver;
+use crate::alt::answers::OverloadedCallee;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::call::ConstructorTArgs;
 use crate::alt::call::TargetWithTParams;
@@ -287,7 +286,7 @@ impl<'a, Ans: LookupAnswer> ArgsExpander<'a, Ans> {
             }
 
             // a constraind typevar argument is one of its constraints, so expand like a union ie try each constraint against overloads + union the matched returns
-            Type::Quantified(q) => match q.restriction(self.solver) {
+            Type::Quantified(q) => match &*q.restriction(self.solver) {
                 Restriction::Constraints(constraints) => constraints.clone(),
                 _ => Vec::new(),
             },
@@ -359,7 +358,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             return first.clone();
         }
         if overload_table.is_ambiguous() {
-            return match self.disambiguate_overload_results(&per_row) {
+            let vars: Vec<Var> = per_row
+                .iter()
+                .flat_map(Type::collect_maybe_placeholder_vars)
+                .collect();
+            return match self.disambiguate_overload_results(&per_row, &vars) {
                 Some(index) => per_row[index].clone(),
                 None => self.heap.mk_any_implicit(),
             };
@@ -384,12 +387,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<HintRef>,
         // If we're constructing a class, its type arguments. A successful call will fill these in.
-        ctor_targs: Option<&mut ConstructorTArgs>,
+        mut ctor_targs: Option<&mut ConstructorTArgs>,
     ) -> (Type, Callable, OverloadTable, ArgMap) {
-        let (self_obj, trace_receiver) = match receiver {
-            OverloadReceiver::None => (None, TraceReceiver::Unknown),
-            OverloadReceiver::Bound(obj) => (Some(obj), TraceReceiver::Present),
-            OverloadReceiver::Stripped => (None, TraceReceiver::Stripped),
+        let is_receiver_rejected = matches!(receiver, OverloadReceiver::Stripped);
+        let self_obj = match receiver {
+            OverloadReceiver::None | OverloadReceiver::Stripped => None,
+            OverloadReceiver::Bound(obj) => Some(obj),
         };
         // There may be Expr values in args and keywords.
         // If we infer them for each overload, we may end up inferring them multiple times.
@@ -563,7 +566,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
 
         if matched
-            && let Some(targs) = ctor_targs
+            && let Some(targs) = ctor_targs.as_deref_mut()
             && let Some(chosen_targs) = closest_overload.ctor_targs
         {
             *targs = chosen_targs;
@@ -573,7 +576,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             closest_overload.func,
             arguments_range,
             matched,
-            trace_receiver,
+            self_obj.is_some(),
+            ctor_targs,
         );
         if matched {
             self.report_deprecated_overload(
@@ -608,30 +612,41 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 closest_overload.argmap,
             )
         } else {
-            if let Ok(specialization_errors) =
-                Vec1::try_from_vec(closest_overload.specialization_errors)
-            {
-                self.add_specialization_errors(
-                    specialization_errors,
-                    Some(&closest_overload.argmap),
+            if is_receiver_rejected {
+                // The caller has reported that no overload accepts the receiver. What is left are
+                // errors inside of the arguments.
+                let values = args.iter().map(|arg| match arg {
+                    CallArg::Arg(value) | CallArg::Star(value, _) => value,
+                });
+                for value in values.chain(keywords.iter().map(|keyword| &keyword.value)) {
+                    value.infer(self, errors);
+                }
+            } else {
+                if let Ok(specialization_errors) =
+                    Vec1::try_from_vec(closest_overload.specialization_errors)
+                {
+                    self.add_specialization_errors(
+                        specialization_errors,
+                        Some(&closest_overload.argmap),
+                        arguments_range,
+                        &closest_overload.call_errors,
+                        None,
+                    );
+                }
+                self.overload_error(
+                    &overloads,
+                    metadata,
+                    self_obj.as_ref(),
+                    &args,
+                    &keywords,
                     arguments_range,
-                    &closest_overload.call_errors,
-                    None,
+                    call_errors,
+                    context,
+                    &closest_overload.func.1.signature,
+                    closest_overload.call_errors,
+                    &closest_overload.argmap,
                 );
             }
-            self.overload_error(
-                &overloads,
-                metadata,
-                self_obj.as_ref(),
-                &args,
-                &keywords,
-                arguments_range,
-                call_errors,
-                context,
-                &closest_overload.func.1.signature,
-                closest_overload.call_errors,
-                &closest_overload.argmap,
-            );
             (
                 self.heap.mk_any_error(),
                 closest_overload.func.1.signature.clone(),
@@ -642,35 +657,31 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Record the overloads considered for a call and the closest one, for IDE services.
-    /// `chosen` says whether the call resolved to the closest overload.
+    /// `chosen` says whether the call resolved to the closest overload. If a constructor makes the
+    /// call, `ctor_targs` gets them instead, because the constructor records one of its methods.
     pub(crate) fn trace_overload_call(
         &self,
         overloads: &[TargetWithTParams<Function>],
         closest: &TargetWithTParams<Function>,
         range: TextRange,
         chosen: bool,
-        receiver: TraceReceiver,
+        has_receiver: bool,
+        ctor_targs: Option<&mut ConstructorTArgs>,
     ) {
         // Guard on the trace sink before building the (per-signature cloned) traces, which
         // would otherwise be wasted work in a normal non-tracing check.
-        if !self.current().tracing_enabled() {
+        if !self.traces_at(range) {
             return;
         }
-        let overload_trace = |target: &TargetWithTParams<Function>| {
-            let tparams = target
-                .0
-                .as_ref()
-                .filter(|tparams| !tparams.is_empty())
-                .cloned();
-            OverloadTrace::new(
-                target.1.signature.clone(),
-                tparams,
-                receiver,
-                target.1.metadata.kind.func_def_id_arc(),
-            )
+        let callee = OverloadedCallee::Candidates {
+            all: overloads.iter().map(|x| x.trace(has_receiver)).collect(),
+            closest: closest.trace(has_receiver),
+            is_closest_chosen: chosen,
         };
-        let all_overload_traces = overloads.iter().map(overload_trace).collect();
-        self.record_overload_trace(range, all_overload_traces, overload_trace(closest), chosen);
+        match ctor_targs {
+            Some(targs) => targs.callee = Some(Box::new(callee)),
+            None => self.record_callee(range, callee),
+        }
     }
 
     /// Report a call to `func` if it is a deprecated overload signature.
@@ -700,18 +711,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(detail) = deprecation.as_error_detail() {
             error_builder = error_builder.with_detail(detail);
         }
-        if let FunctionKind::Def(id) = &func.metadata.kind {
-            let replacement = if id.has_toplevel_qname(self, "contextlib", "contextmanager") {
-                Some(ContextManagerKind::Sync)
-            } else if id.has_toplevel_qname(self, "contextlib", "asynccontextmanager") {
-                Some(ContextManagerKind::Async)
-            } else {
-                None
-            };
-            if let Some(kind) = replacement {
-                error_builder = error_builder
-                    .with_quick_fix(ErrorQuickFix::ReplaceDeprecatedContextManagerReturn(kind));
-            }
+        let replacement = match func.metadata.kind.known() {
+            Some(KnownFunction::ContextlibContextManager) => Some(ContextManagerKind::Sync),
+            Some(KnownFunction::ContextlibAsyncContextManager) => Some(ContextManagerKind::Async),
+            _ => None,
+        };
+        if let Some(kind) = replacement {
+            error_builder = error_builder
+                .with_quick_fix(ErrorQuickFix::ReplaceDeprecatedContextManagerReturn(kind));
         }
         error_builder.emit();
     }
@@ -1236,12 +1243,19 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .iter()
                     .map(|o| o.res.clone())
                     .collect::<Vec<_>>(),
+                &placeholder_vars,
             );
             if let Some(idx) = selected_overload {
                 let overload = matched_overloads
                     .into_iter()
                     .nth(idx)
                     .expect("Could not find selected overload");
+                let snapshot = self.solver().snapshot_reachable_vars(
+                    &hint
+                        .iter()
+                        .flat_map(|hint| hint.types())
+                        .collect::<Vec<_>>(),
+                );
                 // Now that we've selected an overload, use the hint to contextually type the arguments.
                 let contextual_overload = self.call_overload(
                     overload.func,
@@ -1261,6 +1275,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     if !contextual_overload.has_hard_call_errors() {
                         contextual_overload
                     } else {
+                        // A hint that does not fit must not bound the variables in it.
+                        self.solver().restore_vars(snapshot);
                         overload
                     },
                     true,
@@ -1282,28 +1298,39 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
-    fn disambiguate_overload_results(&self, results: &[Type]) -> Option<usize> {
+    /// `vars` are the vars that `results` share with code outside the overloads.
+    fn disambiguate_overload_results(&self, results: &[Type], vars: &[Var]) -> Option<usize> {
+        if results.len() == 1 {
+            return Some(0); // avoid making `vars` opaque when there is nothing to compare
+        }
         // Step 6: does there exist a return type that is consistent with all materializations of
         // every other return type? If so, use this return type. Else, return Any.
         //
         // We check materializations so that we end up with the most "general" return type. E.g.,
         // if the candidates are `A[None]` and `A[Any]`, we want to select `A[Any]`.
         //
-        // First, find a candidate return type.
-        let mut candidate = 0;
-        for (i, result) in results.iter().enumerate().skip(1) {
-            if !self.is_consistent(&result.materialize(self), &results[candidate]) {
-                candidate = i;
-            }
-        }
-        // We've already checked every return type after the candidate.
-        // Check every return type before the candidate.
-        for result in results.iter().take(candidate) {
-            if !self.is_consistent(&result.materialize(self), &results[candidate]) {
-                return None;
-            }
-        }
-        Some(candidate)
+        // That several overloads match is no evidence for the type of an unsolved var, so these
+        // checks must not solve `vars`. E.g., indexing an empty list with `Any` has the candidates
+        // `T` and `list[T]`, and solving `T` to make them consistent would infer a list that
+        // contains itself.
+        self.solver()
+            .with_opaque_vars(vars, self.module().key(), || {
+                // First, find a candidate return type.
+                let mut candidate = 0;
+                for (i, result) in results.iter().enumerate().skip(1) {
+                    if !self.is_consistent(&result.materialize(self), &results[candidate]) {
+                        candidate = i;
+                    }
+                }
+                // We've already checked every return type after the candidate.
+                // Check every return type before the candidate.
+                for result in results.iter().take(candidate) {
+                    if !self.is_consistent(&result.materialize(self), &results[candidate]) {
+                        return None;
+                    }
+                }
+                Some(candidate)
+            })
     }
 
     /// Collect placeholder vars from self_obj and Type-valued arguments.

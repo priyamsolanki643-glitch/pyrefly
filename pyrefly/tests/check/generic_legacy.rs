@@ -778,6 +778,58 @@ class C(typing.Generic[T]):
 );
 
 testcase!(
+    test_module_typevar_after_type_checking_block,
+    r#"
+from typing import assert_type
+import typing
+
+if typing.TYPE_CHECKING:
+    pass
+
+def f(x: typing.AnyStr) -> typing.AnyStr:
+    return x
+
+assert_type(f("a"), str)
+assert_type(f(b"a"), bytes)
+"#,
+);
+
+testcase!(
+    test_aliased_module_typevar_after_type_checking_block,
+    r#"
+from typing import assert_type
+import typing as t
+
+if t.TYPE_CHECKING:
+    pass
+
+def f(x: t.AnyStr) -> t.AnyStr:
+    return x
+
+assert_type(f("a"), str)
+assert_type(f(b"a"), bytes)
+"#,
+);
+
+testcase!(
+    test_typevar_after_second_type_checking_block,
+    r#"
+from typing import TYPE_CHECKING, TypeVar, assert_type
+
+if TYPE_CHECKING:
+    T = TypeVar("T")
+
+if TYPE_CHECKING:
+    pass
+
+def identity(value: T) -> T:
+    return value
+
+assert_type(identity(1), int)
+"#,
+);
+
+testcase!(
     test_error_on_bad_legacy_tparam,
     r#"
 from typing import Any, Generic
@@ -868,6 +920,29 @@ def f(x: lib.T) -> lib.T:
     return x
 assert_type(f(0), int)
     "#,
+);
+
+testcase!(
+    test_function_legacy_typevar_dotted_name_after_assert,
+    TestEnv::one(
+        "lib",
+        r#"
+from typing import TypeVar
+T = TypeVar("T")
+enabled: bool = True
+"#,
+    ),
+    r#"
+import lib
+from typing import assert_type
+
+assert lib.enabled
+
+def identity(x: lib.T) -> lib.T:
+    return x
+
+assert_type(identity("x"), str)
+"#,
 );
 
 testcase!(

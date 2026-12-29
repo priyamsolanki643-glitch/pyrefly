@@ -121,6 +121,52 @@ Declaration Result:
     );
 }
 
+/// The parameter that a keyword names is declared in the function, not where the function is imported.
+#[test]
+fn goto_declaration_of_a_keyword_of_an_imported_function() {
+    let lib = "def foo(x): ...\n";
+    let main = r#"
+from lib import foo
+from lib import foo as bar
+import lib
+foo(x=1)
+#   ^
+bar(x=1)
+#   ^
+lib.foo(x=1)
+#       ^
+"#;
+    let report =
+        get_batched_lsp_operations_report(&[("main", main), ("lib", lib)], get_declaration_report);
+    assert_eq!(
+        r#"
+# main.py
+5 | foo(x=1)
+        ^
+Declaration Result:
+1 | def foo(x): ...
+            ^
+
+7 | bar(x=1)
+        ^
+Declaration Result:
+1 | def foo(x): ...
+            ^
+
+9 | lib.foo(x=1)
+            ^
+Declaration Result:
+1 | def foo(x): ...
+            ^
+
+
+# lib.py
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
 #[test]
 fn goto_declaration_module_binding() {
     let code_import_provider: &str = r#"
@@ -278,9 +324,20 @@ foo
         &[("main", code), ("foo", "x = 1\n")],
         get_declaration_report,
     );
-    assert!(
-        report.contains("Declaration Result:\n3 | import foo\n"),
-        "{report}"
+    assert_eq!(
+        r#"
+# main.py
+4 | foo
+      ^
+Declaration Result:
+3 | import foo
+           ^^^
+
+
+# foo.py
+"#
+        .trim(),
+        report.trim(),
     );
 }
 
@@ -300,8 +357,19 @@ foo
         &[("main", code), ("foo", "x = 1\n")],
         get_declaration_report,
     );
-    assert!(
-        report.contains("Declaration Result:\n3 | import foo\n"),
-        "{report}"
+    assert_eq!(
+        r#"
+# main.py
+6 | foo
+      ^
+Declaration Result:
+3 | import foo
+           ^^^
+
+
+# foo.py
+"#
+        .trim(),
+        report.trim(),
     );
 }

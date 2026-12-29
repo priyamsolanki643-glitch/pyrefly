@@ -335,6 +335,16 @@ enum StaticStyle {
     NestedGlobal { one_body: bool },
 }
 
+/// A write through `global` or `nonlocal` in a class body. A class body runs at the class
+/// statement, so the write is in the flow of the enclosing scope at that point.
+pub(crate) struct ClassCapturedWrite {
+    name: Name,
+    kind: MutableCaptureKind,
+    idx: Idx<Key>,
+    /// Some path through the class body leaves the name unwritten.
+    possibly_unwritten: bool,
+}
+
 /// Information about a mutable capture.
 ///
 /// We track:
@@ -1540,6 +1550,9 @@ struct ScopeClass {
     nn_module_registrations: NNModuleRegistrations,
     has_protocol_base: bool,
     docstring_range: Option<TextRange>,
+    /// Names that classes nested in this body write through `global` or `nonlocal` without this
+    /// body binding them, whose writes are in this body's flow (see `ClassCapturedWrite`).
+    nested_captured_writes: SmallMap<Name, MutableCaptureKind>,
 }
 
 impl ScopeClass {
@@ -1560,6 +1573,7 @@ impl ScopeClass {
             nn_module_registrations: SmallMap::new(),
             has_protocol_base,
             docstring_range,
+            nested_captured_writes: SmallMap::new(),
         }
     }
 
@@ -1786,15 +1800,14 @@ struct ImportUsage {
     module: Option<(ModuleImport, Idx<Key>)>,
 }
 
-/// The module that an `import` statement binds a name to, whether it binds it with `as`, and the
-/// innermost suite of an `if` on the environment that it is in (see
-/// `BindingsBuilder::environment_suite`). Two imports of a module are the same import when all
-/// three are the same: an import in a `TYPE_CHECKING` suite does not replace one outside it at
-/// runtime, though the binder takes the suite as running.
+/// The module that an `import` statement imports, and the innermost suite of an `if` on the
+/// environment that it is in (see `BindingsBuilder::environment_suite`). Two imports of a module
+/// are the same import when both are the same, whether or not either binds its name with `as`: an
+/// import in a `TYPE_CHECKING` suite does not replace one outside it at runtime, though the binder
+/// takes the suite as running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ModuleImport {
     pub(crate) module: ModuleName,
-    pub(crate) alias: bool,
     pub(crate) environment_suite: Option<TextRange>,
 }
 
@@ -2633,9 +2646,6 @@ pub(crate) struct Scope {
     variables: SmallMap<Name, VariableUsage>,
     /// Depth of finally blocks we're in. Resets in new function scopes (PEP 765).
     finally_depth: usize,
-    /// Depth of `try` statements we're in, counting their `except`, `else`, and `finally`
-    /// clauses. Resets in a new scope, as CPython's check for `lazy` imports does (PEP 810).
-    try_depth: usize,
     /// The first source position where relations cannot feed future cleanup or eager scopes.
     relations_start: TextSize,
     /// Stack of active `with` bodies. Resets in new function scopes.
@@ -2729,7 +2739,6 @@ impl Scope {
             has_future_annotations: false,
             variables: SmallMap::new(),
             finally_depth: 0,
-            try_depth: 0,
             relations_start: TextSize::new(0),
             with_blocks: Vec::new(),
             try_fallbacks: Vec::new(),
@@ -3596,16 +3605,6 @@ impl Scopes {
     /// Exit a finally block (PEP 765).
     pub(crate) fn exit_finally(&mut self) {
         self.current_mut().finally_depth -= 1;
-    }
-
-    /// Enter a `try` statement, including its `except`, `else`, and `finally` clauses.
-    pub(crate) fn enter_try(&mut self) {
-        self.current_mut().try_depth += 1;
-    }
-
-    /// Exit a `try` statement.
-    pub(crate) fn exit_try(&mut self) {
-        self.current_mut().try_depth -= 1;
     }
 
     /// Enter the body of a `try` statement with a `finally` body.
@@ -5014,10 +5013,6 @@ impl Scopes {
             .collect()
     }
 
-    pub(crate) fn get_current_flow_idx(&self, name: &Name) -> Option<FlowIdx> {
-        self.current().flow_value(Hashed::new(name)).map(|v| v.idx)
-    }
-
     /// PEP 572: walrus operators inside comprehensions bind to the enclosing
     /// non-comprehension scope. This method updates the flow of the nearest
     /// enclosing non-comprehension scope with the given name and binding idx.
@@ -5606,7 +5601,20 @@ impl Scopes {
     /// Used to bind names in comprehension and lambda scopes, where we
     /// don't have `Definitions` to work from so we discover the names during
     /// the main AST traversal in bindings.
+    ///
+    /// A name that the scope declares `global` or `nonlocal` stays a capture: the target writes to
+    /// the captured name, and is no definition in this scope.
     pub(crate) fn add_lvalue_to_current_static(&mut self, x: &Expr) {
+        if let Expr::Name(name) = x
+            && self
+                .current()
+                .stat
+                .0
+                .get(&name.id)
+                .is_some_and(|info| matches!(info.style, StaticStyle::MutableCapture(..)))
+        {
+            return;
+        }
         self.current_mut().stat.expr_lvalue(x);
     }
 
@@ -5658,6 +5666,7 @@ impl Scopes {
                 original.style,
                 StaticStyle::Anywhere(_)
                     | StaticStyle::SingleDef(_)
+                    | StaticStyle::MergeableImport
                     | StaticStyle::NestedGlobal { .. }
             ) =>
             {
@@ -5967,6 +5976,16 @@ impl Scopes {
         if !matches!(kind, TerminationKind::StaticTest) {
             flow.facts.is_definitely_unreachable = true;
         }
+    }
+
+    /// Start the next cell of a notebook, which can run without the cells before it: the flow is
+    /// live again, with the names that the earlier cells bound.
+    pub(crate) fn start_notebook_cell(&mut self) {
+        let facts = &mut self.current_mut().flow.facts;
+        facts.has_terminated = false;
+        facts.terminated_by_raise = false;
+        facts.is_definitely_unreachable = false;
+        facts.last_stmt_expr = None;
     }
 
     pub(crate) fn set_definitely_unreachable(&mut self, is_definitely_unreachable: bool) {
@@ -6319,6 +6338,7 @@ impl Scopes {
         SmallMap<Name, (ClassFieldDefinition, TextRange, InitializedInClass)>,
         NNModuleRegistrations,
         Vec<(Name, Idx<KeyAnnotation>, Idx<KeyAnnotation>)>,
+        Vec<ClassCapturedWrite>,
     ) {
         let mut field_definitions = SmallMap::new();
         let ScopeTreeNode {
@@ -6338,6 +6358,7 @@ impl Scopes {
         // field definitions — a Final field is legally uninitialized in the class body if it
         // appears in such a method.
         let nn_module_registrations = mem::take(&mut class_scope.nn_module_registrations);
+        let nested_captured_writes = mem::take(&mut class_scope.nested_captured_writes);
         let attributes_set_on_new_instance =
             mem::take(&mut class_scope.attributes_set_on_new_instance);
         let method_attrs: Vec<_> = class_scope.method_defined_attributes().collect();
@@ -6353,6 +6374,37 @@ impl Scopes {
             }
         }
 
+        let captured = class_body
+            .stat
+            .0
+            .iter()
+            .filter_map(|(name, static_info)| match &static_info.style {
+                StaticStyle::MutableCapture(capture) => Some((name, capture.kind)),
+                _ => None,
+            })
+            .chain(
+                nested_captured_writes
+                    .iter()
+                    .map(|(name, kind)| (name, *kind)),
+            );
+        let captured_writes = captured
+            .filter_map(|(name, kind)| {
+                let value = class_body
+                    .flow
+                    .final_entry_mut(Hashed::new(name))?
+                    .value
+                    .as_ref()?;
+                Some(ClassCapturedWrite {
+                    name: name.clone(),
+                    kind,
+                    idx: value.idx.after_loops(),
+                    possibly_unwritten: matches!(
+                        value.style,
+                        FlowStyle::PossiblyUninitialized | FlowStyle::MaybeInitialized(_)
+                    ),
+                })
+            })
+            .collect();
         class_body
             .stat
             .0
@@ -6586,7 +6638,12 @@ impl Scopes {
             class_body.flow_barrier,
         );
         self.pop(); // Also pop the annotation scope that wrapped the class body.
-        (field_definitions, nn_module_registrations, redefinitions)
+        (
+            field_definitions,
+            nn_module_registrations,
+            redefinitions,
+            captured_writes,
+        )
     }
 
     /// Return a pair Some((method_name, class_key)) if we are currently in a method
@@ -7490,6 +7547,97 @@ impl<'a> BindingsBuilder<'a> {
         match idx {
             FlowIdx::Key(idx) => idx,
             FlowIdx::LoopHead(head) => self.loop_head_phi(name, head),
+        }
+    }
+
+    /// Put the `global` and `nonlocal` writes of the class body that just ended, at `range`, in
+    /// the flow after the class statement, where the current scope reads the binding they write:
+    /// the module for `global`, or a function that binds the name for `nonlocal`, or a scope that
+    /// declares the name the same way. An enclosing class body that does not bind the name reads
+    /// it from the nearest enclosing function or module that has it, so it takes the writes into
+    /// its flow if that scope's binding is the one they write, and puts them in its enclosing flow
+    /// when it ends. A write that some path through the class body skips joins the value from
+    /// before the class.
+    #[cold]
+    pub(crate) fn define_class_captured_writes(
+        &mut self,
+        writes: Vec<ClassCapturedWrite>,
+        range: TextRange,
+    ) {
+        for write in writes {
+            // Whether a write through `write.kind` reaches the binding of the name that `scope`
+            // has, if `scope` is a function or the module, and has the name or is the module.
+            let reaches = |scope: &Scope| match &scope.kind {
+                ScopeKind::Module => Some(write.kind == MutableCaptureKind::Global),
+                ScopeKind::Function(_) | ScopeKind::Method(_) => {
+                    scope.stat.0.get(&write.name).map(|info| match &info.style {
+                        StaticStyle::MutableCapture(capture) => capture.kind == write.kind,
+                        _ => write.kind == MutableCaptureKind::Nonlocal,
+                    })
+                }
+                _ => None,
+            };
+            // For an enclosing class body that does not bind the name, the value of the name in
+            // the scope it reads the name from.
+            let read_from = {
+                let mut scopes = self.scopes.iter_rev();
+                let scope = scopes.next().expect("the scope the class statement is in");
+                let declared = scope.stat.0.get(&write.name).map(|info| match &info.style {
+                    StaticStyle::MutableCapture(capture) => Some(capture.kind),
+                    _ => None,
+                });
+                match (&scope.kind, declared) {
+                    (_, Some(Some(kind))) if kind == write.kind => None,
+                    (ScopeKind::Class(_), None) => {
+                        match scopes.find(|scope| reaches(scope).is_some()) {
+                            Some(target) if reaches(target) == Some(true) => Some(
+                                target
+                                    .flow_value(Hashed::new(&write.name))
+                                    .map(|value| value.idx),
+                            ),
+                            _ => continue,
+                        }
+                    }
+                    _ if reaches(scope) == Some(true) => None,
+                    _ => continue,
+                }
+            };
+            let mut possibly_unwritten = write.possibly_unwritten;
+            let mut previous = self.scopes.current_flow_idx(&write.name);
+            if let Some(read_value) = read_from {
+                // Until this body takes a write of the name, it reads the name's value in the
+                // scope that the write is to. Its flow has no value to join the write with at the
+                // end of a branch or loop it is in, so the write joins that value here.
+                let current = self.scopes.current();
+                if previous.is_none() && !(current.forks.is_empty() && current.loops.is_empty()) {
+                    possibly_unwritten = true;
+                    previous = read_value;
+                }
+                let ScopeKind::Class(class_scope) = &mut self.scopes.current_mut().kind else {
+                    unreachable!("only a class body reads the name from another scope");
+                };
+                class_scope
+                    .nested_captured_writes
+                    .insert(write.name.clone(), write.kind);
+            }
+            let (idx, style) = match (possibly_unwritten, previous) {
+                (false, _) => (write.idx, FlowStyle::Other),
+                (true, None) => (write.idx, FlowStyle::PossiblyUninitialized),
+                (true, Some(previous)) => {
+                    let previous = self.flow_idx_key(&write.name, previous);
+                    let branches = [previous, write.idx].map(|value_key| BranchInfo {
+                        value_key,
+                        reach: None,
+                    });
+                    let idx = self.insert_binding(
+                        Key::Phi(Box::new((write.name.clone(), range))),
+                        Binding::Phi(JoinStyle::SimpleMerge, Box::new(branches), None),
+                    );
+                    (idx, FlowStyle::Other)
+                }
+            };
+            self.scopes
+                .define_in_current_flow(Hashed::new(&write.name), idx, style);
         }
     }
 
@@ -10212,6 +10360,35 @@ impl<'a> BindingsBuilder<'a> {
         scope.flow.facts.last_stmt_expr = None;
     }
 
+    /// Start a branch where the first branch finished in the current fork ended, taking that
+    /// branch out of the fork. A `try` statement's `else` clause continues its body, but is bound
+    /// after its `except` clauses, which come first in the source.
+    pub(crate) fn resume_first_branch(&mut self) {
+        let scope = self.scopes.current_mut();
+        let fork = scope.forks.last_mut().unwrap();
+        assert!(
+            !fork.clauses && !fork.branch_started,
+            "a branch resumes only between the branches of a fork that is not an `if` statement"
+        );
+        fork.branch_started = true;
+        let Delta { entries, facts } = fork.branches.remove(0);
+        for (id, info) in entries {
+            scope.flow.write(id, info);
+        }
+        scope.flow.facts = facts;
+    }
+
+    /// Finish the branch started by `resume_first_branch`, putting it back first among the
+    /// fork's branches, so the join after the fork sees the branches in the same order.
+    pub(crate) fn finish_resumed_branch(&mut self) {
+        self.finish_branch();
+        let branches = &mut self.scopes.current_mut().forks.last_mut().unwrap().branches;
+        let resumed = branches
+            .pop()
+            .expect("the resumed branch was just finished");
+        branches.insert(0, resumed);
+    }
+
     /// Abandon a branch we began without including it in the merge. Used for a few cases
     /// where we need to analyze a test, but we then determine statically that the branch
     /// is unreachable in a way that should not be analyzed (e.g. python version and platform
@@ -11059,7 +11236,9 @@ impl<'a> BindingsBuilder<'a> {
         // reaches this one.
         let mut decided_earlier = false;
         let last = values.len().saturating_sub(1);
-        for (i, value) in values.iter_mut().enumerate() {
+        let last_end = values.last().map(|value| value.range().end());
+        let mut values = values.iter_mut().enumerate().peekable();
+        while let Some((i, value)) = values.next() {
             let tested = i < last || last_tested;
             let (false_path, ops) =
                 self.bind_test_from(value, &mut usage.as_condition(), start, tested);
@@ -11076,7 +11255,14 @@ impl<'a> BindingsBuilder<'a> {
                 }
             }
             // An operand that always decides the operation makes the rest of it unreachable.
-            if static_value == short_circuit {
+            if static_value == short_circuit && !decided_earlier {
+                if let Some((_, next)) = values.peek()
+                    && let Some(end) = last_end
+                    && !self.scopes.has_terminated()
+                {
+                    // No other checker reports such an operand, so it is not reported either.
+                    self.record_unchecked(TextRange::new(next.range().start(), end));
+                }
                 self.scopes.set_definitely_unreachable(true);
                 decided_earlier = true;
             }

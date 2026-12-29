@@ -18,6 +18,7 @@ use pyrefly_types::types::AnyStyle;
 use pyrefly_util::visit::Visit;
 use pyrefly_util::visit::VisitMut;
 use ruff_python_ast::AtomicNodeIndex;
+use ruff_python_ast::CmpOp;
 use ruff_python_ast::Comprehension;
 use ruff_python_ast::Decorator;
 use ruff_python_ast::Expr;
@@ -272,26 +273,12 @@ enum TestAssertion {
     AssertIsNotNone,
     AssertIsInstance,
     AssertNotIsInstance,
-    AssertIs,
-    AssertIsNot,
-    AssertEqual,
-    AssertNotEqual,
-    AssertIn,
-    AssertNotIn,
+    /// An assertion that two arguments satisfy a comparison, such as `assertEqual(a, b)` for
+    /// `a == b`. It narrows like the comparison.
+    Compare(CmpOp),
 }
 
 impl TestAssertion {
-    fn symmetric_narrow_ops(
-        args: &[Expr],
-        make_op: fn(Expr) -> AtomicNarrowOp,
-    ) -> Option<NarrowOps> {
-        let arg0 = args.first()?;
-        let arg1 = args.get(1)?;
-        let mut ops = NarrowOps::from_single_narrow_op(arg0, make_op(arg1.clone()), arg0.range());
-        ops.and_single_narrow_op(arg1, make_op(arg0.clone()), arg1.range());
-        Some(ops)
-    }
-
     fn to_narrow_ops(&self, builder: &BindingsBuilder, args: &[Expr]) -> Option<NarrowOps> {
         match self {
             Self::AssertTrue if let Some(arg0) = args.first() => {
@@ -340,29 +327,8 @@ impl TestAssertion {
                     arg0.range(),
                 ))
             }
-            Self::AssertEqual => Self::symmetric_narrow_ops(args, AtomicNarrowOp::Eq),
-            Self::AssertNotEqual => Self::symmetric_narrow_ops(args, AtomicNarrowOp::NotEq),
-            Self::AssertIs => Self::symmetric_narrow_ops(args, AtomicNarrowOp::Is),
-            Self::AssertIsNot => Self::symmetric_narrow_ops(args, AtomicNarrowOp::IsNot),
-            Self::AssertIn
-                if let Some(arg0) = args.first()
-                    && let Some(arg1) = args.get(1) =>
-            {
-                Some(NarrowOps::from_single_narrow_op(
-                    arg0,
-                    AtomicNarrowOp::In(arg1.clone()),
-                    arg0.range(),
-                ))
-            }
-            Self::AssertNotIn
-                if let Some(arg0) = args.first()
-                    && let Some(arg1) = args.get(1) =>
-            {
-                Some(NarrowOps::from_single_narrow_op(
-                    arg0,
-                    AtomicNarrowOp::NotIn(arg1.clone()),
-                    arg0.range(),
-                ))
+            Self::Compare(cmp_op) if let [left, right, ..] = args => {
+                Some(NarrowOps::from_comparison(builder, left, *cmp_op, right))
             }
             _ => None,
         }
@@ -421,7 +387,7 @@ impl<'a> BindingsBuilder<'a> {
         }
         // Names declared by `@shape_vars` are in scope only inside `Shaped` strings.
         if let Some(shape_var) = self.shape_var(&name.id) {
-            return self.insert_read(short_name, Binding::Quantified(Box::new(shape_var)));
+            return self.insert_read(short_name, Binding::Quantified(shape_var));
         }
         let hashed = Hashed::new(&name.id);
         let lookup_result = self.lookup_name_at(hashed, usage, Some(name.range));
@@ -576,28 +542,23 @@ impl<'a> BindingsBuilder<'a> {
             if i == 0 {
                 self.scopes.push(Scope::comprehension(range));
             }
-            // Incomplete nested comprehensions can have identical iterators
-            // for inner and outer loops. It is safe to overwrite it because it literally the same.
-            let iterable_value_idx = self.insert_binding_overwrite(
-                Key::Anon(comp.iter.range()),
-                Binding::IterableValueComprehension(
+            self.scopes.add_lvalue_to_current_static(&comp.target);
+            let is_unpacking = matches!(&comp.target, Expr::Tuple(_) | Expr::List(_));
+            // A comprehension target cannot be annotated, so the annotation is always `None`.
+            self.bind_target_no_expr(&mut comp.target, &|_ann_is_none| {
+                Binding::IterableValueLoop(
+                    None,
                     Box::new(comp.iter.clone()),
                     IsAsync::new(comp.is_async),
-                    comp.target.range(),
-                    matches!(&comp.target, Expr::Tuple(_) | Expr::List(_)),
-                ),
-            );
-            self.scopes.add_lvalue_to_current_static(&comp.target);
-            // A comprehension target cannot be annotated, so it is safe to ignore the
-            // annotation (which is None) and just use a `Forward` here.
-            self.bind_target_no_expr(&mut comp.target, &|_ann_is_none| {
-                Binding::Forward(iterable_value_idx)
+                    is_unpacking,
+                    false,
+                )
             });
             // The rest of the comprehension is evaluated on the path on which each condition is
             // true.
             for x in comp.ifs.iter_mut() {
                 let bound = self.bind_test(x, &mut usage.as_condition());
-                self.write_test_path(bound.true_path, NarrowUseLocation::Span(comp.range));
+                self.write_test_path(bound.true_path, NarrowUseLocation::Span(x.range()));
             }
         }
     }
@@ -724,12 +685,12 @@ impl<'a> BindingsBuilder<'a> {
             "assertIsNotNone" => TestAssertion::AssertIsNotNone,
             "assertIsInstance" => TestAssertion::AssertIsInstance,
             "assertNotIsInstance" => TestAssertion::AssertNotIsInstance,
-            "assertIs" => TestAssertion::AssertIs,
-            "assertIsNot" => TestAssertion::AssertIsNot,
-            "assertEqual" => TestAssertion::AssertEqual,
-            "assertNotEqual" => TestAssertion::AssertNotEqual,
-            "assertIn" => TestAssertion::AssertIn,
-            "assertNotIn" => TestAssertion::AssertNotIn,
+            "assertIs" => TestAssertion::Compare(CmpOp::Is),
+            "assertIsNot" => TestAssertion::Compare(CmpOp::IsNot),
+            "assertEqual" => TestAssertion::Compare(CmpOp::Eq),
+            "assertNotEqual" => TestAssertion::Compare(CmpOp::NotEq),
+            "assertIn" => TestAssertion::Compare(CmpOp::In),
+            "assertNotIn" => TestAssertion::Compare(CmpOp::NotIn),
             _ => return None,
         };
         let class_name = self.scopes.enclosing_class_name()?.as_str();
@@ -1184,7 +1145,7 @@ impl<'a> BindingsBuilder<'a> {
                 // the enclosing (non-comprehension) scope.
                 if self.scopes.in_comprehension()
                     && let Expr::Name(name) = &*x.target
-                    && let Some(idx) = self.scopes.get_current_flow_idx(&name.id)
+                    && let Some(idx) = self.scopes.current_flow_idx(&name.id)
                 {
                     let idx = self.flow_idx_key(&name.id, idx);
                     self.bind_name_in_enclosing_non_comprehension_scope(&name.id, idx);

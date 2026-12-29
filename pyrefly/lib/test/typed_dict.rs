@@ -3351,6 +3351,30 @@ def from_target(t: Target) -> Target:
 );
 
 testcase!(
+    test_methods_of_typed_dict_with_generic_base,
+    r#"
+from typing import TypedDict, assert_type
+
+class Base[T](TypedDict, total=False):
+    foo: T
+class Middle[S](Base[list[S]]): ...
+class Leaf(Middle[int]): ...
+class Sub(Base[str]): ...
+
+def f(x: Sub, y: Leaf) -> None:
+    Sub(foo="a")
+    Sub(foo=1)  # E: `Literal[1]` is not assignable to parameter `foo` with type `str`
+    assert_type(x.get("foo"), str | None)
+    assert_type(x.get("foo", 1), str | int)
+    assert_type(x.setdefault("foo", "a"), str)
+    assert_type(x.pop("foo"), str)
+    x.update(foo="a")
+    x.update([("foo", "a")])
+    assert_type(y.get("foo"), list[int] | None)
+"#,
+);
+
+testcase!(
     test_typed_dict_unpacking_anonymous_typed_dict,
     r#"
 from typing import NotRequired, TypedDict
@@ -3559,5 +3583,81 @@ def f(c: type[TD], g: type[GTD[int]]) -> None:
     c({"x": "s"})  # E: `Literal['s']` is not assignable to TypedDict key `x` with type `int`
     assert_type(g(x=1), GTD[int])
     g(x="s")  # E: Argument `Literal['s']` is not assignable to parameter `x` with type `int`
+"#,
+);
+
+testcase!(
+    test_not_required_key_narrowed_on_type_var,
+    TestEnv::new().enable_not_required_key_access_error(),
+    r#"
+from typing import NotRequired, TypedDict, TypeVar, assert_type
+
+class Data(TypedDict):
+    value: NotRequired[int]
+
+class Other(TypedDict):
+    value: NotRequired[str]
+
+C = TypeVar("C", Data, Other)
+
+def unguarded[T: Data](data: T) -> None:
+    data["value"]  # E: TypedDict key `value` may be absent
+
+def present[T: Data](data: T) -> None:
+    if "value" in data:
+        assert_type(data["value"], int)
+
+def early_return[T: Data](data: T) -> None:
+    if "value" not in data:
+        return
+    data["value"]
+
+def union_bound[T: Data | Other](data: T) -> None:
+    if "value" in data:
+        data["value"]
+
+def constrained(data: C) -> None:
+    if "value" in data:
+        data["value"]
+"#,
+);
+
+testcase!(
+    test_not_required_key_get_narrowed_on_type_var,
+    TestEnv::new().enable_not_required_key_access_error(),
+    r#"
+from typing import NotRequired, TypedDict, assert_type
+
+class Data(TypedDict):
+    value: NotRequired[int]
+
+def get_guard[T: Data](data: T) -> None:
+    if data.get("value") is not None:
+        data["value"]
+
+def get_after_in_guard[T: Data](data: T) -> None:
+    if "value" in data:
+        value = data.get("value")
+        assert_type(value, int)
+
+class Reader[T: Data]:
+    data: T
+
+    def read(self) -> None:
+        if self.data.get("value") is not None:
+            self.data["value"]
+"#,
+);
+
+testcase!(
+    test_fields_agree_with_generic_extra_items_of_base,
+    r#"
+from typing import NotRequired, TypedDict
+
+class Extra[T](TypedDict, extra_items=T): ...
+class Good(Extra[int]):
+    foo: NotRequired[int]
+class Bad(Extra[int]):
+    foo: NotRequired[str]  # E: `str` is not consistent with `extra_items` type `int` of TypedDict `Extra`
 "#,
 );

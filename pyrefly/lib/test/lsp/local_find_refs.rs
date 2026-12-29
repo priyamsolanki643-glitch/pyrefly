@@ -14,9 +14,11 @@ use pyrefly_build::handle::Handle;
 use pyrefly_python::module::TextRangeWithModule;
 use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
+use starlark_map::small_map::SmallMap;
 use tempfile::TempDir;
 
 use crate::state::lsp::FindPreference;
+use crate::state::lsp::ImportBehavior;
 use crate::state::lsp::OverriddenMembers;
 use crate::state::lsp::ReferenceOptions;
 use crate::state::require::Require;
@@ -67,6 +69,40 @@ fn no_references_test() {
 2 | 1234567
       ^
 References:
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+#[test]
+fn nonlocal_write_in_class_body_test() {
+    let code = r#"
+def f():
+    x = 1
+    class C:
+        nonlocal x
+        x = 2
+    print(x)
+#         ^
+"#;
+    let report = get_batched_lsp_operations_report(&[("main", code)], |state, handle, position| {
+        get_test_report(state, handle, position, true)
+    });
+    assert_eq!(
+        r#"
+# main.py
+7 |     print(x)
+              ^
+References:
+3 |     x = 1
+        ^
+5 |         nonlocal x
+                     ^
+6 |         x = 2
+            ^
+7 |     print(x)
+              ^
 "#
         .trim(),
         report.trim(),
@@ -594,6 +630,38 @@ References:
 # xxx.py
 
 # xxx.yyy.py
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
+/// A keyword refers to the parameter of the function, also if an import gives the function another name.
+#[test]
+fn references_from_a_keyword_of_a_function_imported_under_another_name() {
+    let main = r#"
+from lib import foo as bar
+bar(x=1)
+#   ^
+bar(x=2)
+"#;
+    let report = get_batched_lsp_operations_report(
+        &[("main", main), ("lib", "def foo(x): ...\n")],
+        |state, handle, position| get_test_report(state, handle, position, true),
+    );
+    assert_eq!(
+        r#"
+# main.py
+3 | bar(x=1)
+        ^
+References:
+3 | bar(x=1)
+        ^
+5 | bar(x=2)
+        ^
+
+
+# lib.py
 "#
         .trim(),
         report.trim(),
@@ -1699,6 +1767,43 @@ References:
     );
 }
 
+// An import is a reference to the definition that it finds, also if another import of the same name
+// binds the variable too.
+#[test]
+fn references_to_a_name_that_two_modules_define() {
+    let definition = "def foo(): ...\n#   ^\n";
+    let main = "try:\n    from b import foo\nexcept ImportError:\n    from a import foo\nfoo()\n";
+    let report = get_batched_lsp_operations_report(
+        &[("a", definition), ("b", definition), ("main", main)],
+        get_global_test_report,
+    );
+    assert_eq!(
+        r#"
+# a.py
+1 | def foo(): ...
+        ^
+References:
+4 |     from a import foo
+                      ^^^
+
+
+# b.py
+1 | def foo(): ...
+        ^
+References:
+2 |     from b import foo
+                      ^^^
+5 | foo()
+    ^^^
+
+
+# main.py
+"#
+        .trim(),
+        report.trim(),
+    );
+}
+
 /// Each `@overload` of a function is a reference to the same symbol as its implementation.
 #[test]
 fn overloaded_function_references() {
@@ -2174,6 +2279,11 @@ fn references_to_a_class_rebound_with_itself() {
             "def decorate(c): return c\nclass Foo: ...\nFoo = decorate(Foo)\n# ^\nFoo()\n",
             "references: 2:7, 3:1, 3:16, 5:1\nwithout reassignments: 2:7, 3:16, 5:1\nhighlights: 2:7, 3:1, 3:16, 5:1",
         ),
+        // A call can make the class too.
+        (
+            "from collections import namedtuple\ndef decorate(c): return c\nFoo = namedtuple(\"Foo\", \"x\")\n# ^\nFoo = decorate(Foo)\nFoo(1)\n",
+            "references: 3:1, 5:1, 5:16, 6:1\nwithout reassignments: 3:1, 5:16, 6:1\nhighlights: 3:1, 5:1, 5:16, 6:1",
+        ),
     ] {
         let report = reference_modes(&[("main", code)]);
         assert_eq!(report.trim(), expected, "{report}");
@@ -2235,5 +2345,329 @@ def f(exact: Shaped[int, "Alias"], escaped: Shaped[int, "\x41lias"]) -> None: ..
             exact.start() + TextSize::from(1),
             exact.end() - TextSize::from(1)
         )]
+    );
+}
+
+/// The lines with the references that `textDocument/references` finds from each whole-word
+/// occurrence of `name` in `files`, with each reference in brackets. Occurrences that find the same
+/// references are listed together. The references must not depend on which other files are open.
+fn references_from_each_occurrence(files: &[(&'static str, &str)], name: &str) -> String {
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let [indexed, open] = [Require::Indexing, Require::Everything].map(|require| {
+        let mut env = TestEnv::new()
+            .with_default_require_level(require)
+            .with_run_require(require);
+        for (file, code) in files {
+            env.add(file, code);
+        }
+        let (state, handle) = env.to_state();
+        let mut groups: SmallMap<String, Vec<String>> = SmallMap::new();
+        for (file, code) in files {
+            let handle = handle(file);
+            let mut transaction = state.transaction();
+            transaction.run(slice::from_ref(&handle), Require::Everything, None);
+            for (position, _) in code.match_indices(name) {
+                if is_word(code[..position].chars().next_back())
+                    || is_word(code[position + name.len()..].chars().next())
+                {
+                    continue;
+                }
+                let position = TextSize::try_from(position).unwrap();
+                let definition = transaction
+                    .find_definition(
+                        &handle,
+                        position,
+                        FindPreference {
+                            import_behavior: ImportBehavior::StopAtRenamedImports,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                    .first()
+                    .clone();
+                let references = transaction
+                    .find_global_references_from_definition(
+                        *handle.sys_info(),
+                        definition.metadata,
+                        TextRangeWithModule::new(definition.module, definition.definition_range),
+                        ReferenceOptions::all(true),
+                    )
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|(module, ranges)| {
+                        let mut code = module.contents().as_str().to_owned();
+                        for range in ranges.into_iter().rev() {
+                            code.insert(range.end().to_usize(), ']');
+                            code.insert(range.start().to_usize(), '[');
+                        }
+                        code.lines()
+                            .zip(module.contents().lines())
+                            .enumerate()
+                            .filter(|(_, (marked, original))| marked != original)
+                            .map(|(i, (marked, _))| {
+                                format!("  {}:{}: {marked}\n", module.name(), i + 1)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                let start = transaction
+                    .get_module_info(&handle)
+                    .unwrap()
+                    .to_lsp_position(position);
+                groups.entry(references).or_default().push(format!(
+                    "{file}:{}:{}",
+                    start.line + 1,
+                    start.character + 1
+                ));
+            }
+        }
+        groups
+            .into_iter()
+            .map(|(references, occurrences)| format!("{}\n{references}", occurrences.join(", ")))
+            .join("\n")
+    });
+    assert_eq!(
+        indexed, open,
+        "the references depend on which files are open"
+    );
+    indexed
+}
+
+// A name is found through every import of it: under another name, spelled with letters that Python
+// normalizes, by a star import, as an attribute, and through a module that imports it. A module that
+// imports it under another name defines that name, whose references are its own.
+#[test]
+fn references_through_imports_in_other_modules() {
+    let files = [
+        ("lib", "def foo(): ...\n"),
+        ("direct", "from lib import foo\nfoo()\n"),
+        ("renamed", "from lib import foo as f\nf()\n"),
+        ("full_width", "from lib import ｆｏｏ as g\ng()\n"),
+        ("star", "from lib import *\nfoo()\n"),
+        ("attribute", "import lib\nlib.foo()\n"),
+        ("through", "from direct import foo\nfoo()\n"),
+        ("through_star", "from star import foo\nfoo()\n"),
+        ("defines_bar", "from lib import foo as bar\n"),
+        ("through_bar", "from defines_bar import bar\nbar()\n"),
+    ];
+    assert_eq!(
+        references_from_each_occurrence(&files, "foo"),
+        r#"
+lib:1:5, direct:1:17, direct:2:1, renamed:1:17, star:2:1, attribute:2:5, through:1:20, through:2:1, through_star:1:18, through_star:2:1, defines_bar:1:17
+  attribute:2: lib.[foo]()
+  defines_bar:1: from lib import [foo] as bar
+  direct:1: from lib import [foo]
+  direct:2: [foo]()
+  full_width:1: from lib import [ｆｏｏ] as g
+  lib:1: def [foo](): ...
+  renamed:1: from lib import [foo] as f
+  star:2: [foo]()
+  through:1: from direct import [foo]
+  through:2: [foo]()
+  through_star:1: from star import [foo]
+  through_star:2: [foo]()
+"#
+        .trim_start(),
+    );
+    assert_eq!(
+        references_from_each_occurrence(&files, "bar"),
+        r#"
+defines_bar:1:24, through_bar:1:25, through_bar:2:1
+  defines_bar:1: from lib import foo as [bar]
+  through_bar:1: from defines_bar import [bar]
+  through_bar:2: [bar]()
+"#
+        .trim_start(),
+    );
+}
+
+// Bug: the imports of a definition that is itself spelled with letters that Python normalizes are not
+// found, because they have the normalized name.
+#[test]
+fn references_to_definition_spelled_with_normalized_letters() {
+    assert_eq!(
+        references_from_each_occurrence(
+            &[
+                ("lib", "def ｆｏｏ(): ...\nfoo()\n"),
+                ("main", "from lib import foo\nfoo()\n"),
+            ],
+            "foo",
+        ),
+        r#"
+lib:2:1, main:1:17, main:2:1
+  lib:1: def [ｆｏｏ](): ...
+  lib:2: [foo]()
+"#
+        .trim_start(),
+    );
+}
+
+// A module's `__getattr__` defines each name that the module does not, so the imports of such names
+// are references to it.
+#[test]
+fn references_to_module_getattr() {
+    assert_eq!(
+        references_from_each_occurrence(
+            &[
+                ("lib", "foo = 1\ndef __getattr__(name: str) -> int: ...\n",),
+                ("main", "from lib import foo, bar\nprint(foo, bar)\n"),
+            ],
+            "__getattr__",
+        ),
+        r#"
+lib:2:5
+  lib:2: def [__getattr__](name: str) -> int: ...
+  main:1: from lib import foo, [bar]
+  main:2: print(foo, [bar])
+"#
+        .trim_start(),
+    );
+}
+
+// Every name that refers to a module finds the same references: the module's name in each import, and
+// the names that an import binds to it. The definition of the module is the start of its file, which
+// is not one of them, because no name is there: line 1 of `foo` is not in the report.
+#[test]
+fn references_to_module() {
+    assert_eq!(
+        references_from_each_occurrence(
+            &[
+                ("foo", "x = 1\nclass C: ...\n"),
+                (
+                    "main",
+                    "import foo\n__all__ = [\"foo\"]\ny: \"foo.C\" = foo.C()\n",
+                ),
+                (
+                    "other",
+                    "from foo import x, __file__\nimport foo as f\nprint(f.x, f.__file__)\n",
+                ),
+                ("through", "from main import foo\nprint(foo.x)\n"),
+                (
+                    "fallback",
+                    "try:\n    import foo\nexcept ImportError:\n    foo = None\nprint(foo)\n",
+                ),
+            ],
+            "foo",
+        ),
+        r#"
+main:1:8, main:2:13, main:3:5, main:3:14, other:1:6, other:2:8, through:1:18, through:2:7, fallback:2:12, fallback:5:7
+  fallback:2:     import [foo]
+  fallback:5: print([foo])
+  main:1: import [foo]
+  main:2: __all__ = ["[foo]"]
+  main:3: y: "[foo].C" = [foo].C()
+  other:1: from [foo] import x, __file__
+  other:2: import [foo] as f
+  through:1: from main import [foo]
+  through:2: print([foo].x)
+
+fallback:4:5
+  fallback:4:     [foo] = None
+  fallback:5: print([foo])
+"#
+        .trim_start(),
+    );
+}
+
+// Bug: only the definition of `__file__`, which every module has, is found, not its references. The
+// definition is the start of the module's file, as the module's own is, but the references to the
+// module are not references to `__file__`.
+#[test]
+fn references_to_module_dunder_name() {
+    assert_eq!(
+        references_from_each_occurrence(
+            &[
+                ("foo", "x = 1\n"),
+                (
+                    "main",
+                    "import foo\nfrom foo import __file__\nprint(foo.__file__, __file__)\n",
+                ),
+            ],
+            "__file__",
+        ),
+        r#"
+main:2:17, main:3:11, main:3:21
+  foo:1: []x = 1
+"#
+        .trim_start(),
+    );
+}
+
+// `import foo.bar` names the package `foo` as well as its submodule. `from foo.bar import x` does so
+// too, though it does not depend on the contents of `foo`.
+#[test]
+fn references_to_package_and_submodule() {
+    let files = [
+        ("foo", ""),
+        ("foo.bar", "x = 1\n"),
+        (
+            "foo.baz",
+            "from . import bar\nfrom .bar import x\nprint(bar.x)\n",
+        ),
+        ("main", "import foo.bar\nprint(foo.bar.x)\n"),
+        ("other", "from foo import bar\nprint(bar.x)\n"),
+        ("only", "from foo.bar import x\n"),
+        (
+            "spaced",
+            "import foo . bar\nimport foo.\\\n    bar\nprint(foo . bar . x)\n",
+        ),
+    ];
+    assert_eq!(
+        references_from_each_occurrence(&files, "foo"),
+        r#"
+main:1:8, main:2:7, other:1:6, only:1:6, spaced:1:8, spaced:2:8, spaced:4:7
+  main:1: import [foo].bar
+  main:2: print([foo].bar.x)
+  only:1: from [foo].bar import x
+  other:1: from [foo] import bar
+  spaced:1: import [foo] . bar
+  spaced:2: import [foo].\
+  spaced:4: print([foo] . bar . x)
+"#
+        .trim_start(),
+    );
+    assert_eq!(
+        references_from_each_occurrence(&files, "bar"),
+        r#"
+foo.baz:1:15, foo.baz:2:7, foo.baz:3:7, main:1:12, main:2:11, other:1:17, other:2:7, only:1:10, spaced:1:14, spaced:3:5, spaced:4:13
+  foo.baz:1: from . import [bar]
+  foo.baz:2: from .[bar] import x
+  foo.baz:3: print([bar].x)
+  main:1: import foo.[bar]
+  main:2: print(foo.[bar].x)
+  only:1: from foo.[bar] import x
+  other:1: from foo import [bar]
+  other:2: print([bar].x)
+  spaced:1: import foo . [bar]
+  spaced:3:     [bar]
+  spaced:4: print(foo . [bar] . x)
+"#
+        .trim_start(),
+    );
+}
+
+// Bug: the name in a `global` or `nonlocal` statement is a reference to the module too.
+#[test]
+fn references_to_module_leave_out_global_statement() {
+    assert_eq!(
+        references_from_each_occurrence(
+            &[
+                ("foo", "x = 1\n"),
+                (
+                    "main",
+                    "import foo\ndef f():\n    global foo\n    print(foo.x)\n    foo = None\n",
+                ),
+            ],
+            "foo",
+        ),
+        r#"
+main:1:8, main:3:12, main:4:11
+  main:1: import [foo]
+  main:4:     print([foo].x)
+
+main:5:5
+  main:5:     [foo] = None
+"#
+        .trim_start(),
     );
 }

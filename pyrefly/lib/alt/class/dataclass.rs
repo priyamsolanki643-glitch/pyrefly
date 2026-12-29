@@ -17,7 +17,6 @@ use pyrefly_types::class::ClassType;
 use pyrefly_types::display::ClassDisplayContext;
 use pyrefly_types::function::FuncMetadata;
 use pyrefly_types::function::Function;
-use pyrefly_types::keywords::ConverterMap;
 use pyrefly_types::keywords::DataclassFieldDefault;
 use pyrefly_types::keywords::DataclassFieldKeywords;
 use pyrefly_types::keywords::TypeMap;
@@ -156,70 +155,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.get_pydantic_root_model_type_via_mro(cls, metadata)
             {
                 self.get_pydantic_root_model_init(cls, root_model_type, has_strict, Some(dataclass))
-            } else if metadata.is_pydantic_model() {
-                // Pydantic models with RootModel fields need type expansion
-                let transform_type: &dyn Fn(Type) -> Type = &|ty: Type| {
-                    if let Some(root_type) = self.extract_root_model_inner_type(&ty) {
-                        self.union(ty, root_type)
-                    } else {
-                        ty
-                    }
-                };
-
-                // For BaseSettings, all fields are treated as having defaults
-                // since they can be populated from environment variables
-                let force_optional = matches!(
-                    metadata.pydantic_model_kind(),
-                    Some(PydanticModelKind::BaseSettings)
-                );
-
-                let field_types: Vec<Type> = self
-                    .iter_fields(cls, dataclass, false, &kw_only_by_class)
-                    .into_iter()
-                    .map(|(_, field, _)| field.ty())
-                    .collect();
-                let converter_table = self.build_pydantic_lax_conversion_table(&field_types);
-
-                self.get_dataclass_init(
-                    cls,
-                    dataclass,
-                    dataclass.kws.strict,
-                    transform_type,
-                    force_optional,
-                    converter_table,
-                    &kw_only_by_class,
-                    errors,
-                )
             } else {
-                // Regular dataclasses: no type transformation, no conversion table
-                self.get_dataclass_init(
-                    cls,
-                    dataclass,
-                    dataclass.kws.strict,
-                    &|ty| ty,
-                    false,
-                    ConverterMap::new(),
-                    &kw_only_by_class,
-                    errors,
-                )
+                self.get_dataclass_init(cls, dataclass, &kw_only_by_class, errors)
             };
             fields.insert(dunder::INIT, init_method);
         } else if matches!(dataclass.kind, DataclassKind::Attrs { .. }) {
             // With `init=False`, attrs still synthesizes the field initializer but names it
             // `__attrs_init__` so a hand-written `__init__` can delegate to it.
-            let init_method = self.get_dataclass_init(
-                cls,
-                dataclass,
-                dataclass.kws.strict,
-                &|ty| ty,
-                false,
-                ConverterMap::new(),
-                &kw_only_by_class,
-                errors,
-            );
+            let init_method = self.get_dataclass_init(cls, dataclass, &kw_only_by_class, errors);
             fields.insert(Name::new_static("__attrs_init__"), init_method);
         }
-        if metadata.is_pydantic_model()
+        if dataclass.kind.is_pydantic()
             && let Some(model_construct) =
                 self.get_pydantic_model_construct(cls, dataclass, &kw_only_by_class)
         {
@@ -315,7 +261,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 None if dataclass.kws.frozen => HashAction::Synthesize,
                 None => HashAction::SetNone,
             },
-            DataclassKind::Dataclass { .. } => {
+            DataclassKind::Dataclass { .. }
+            | DataclassKind::PydanticModel { .. }
+            | DataclassKind::PydanticDataclass { .. } => {
                 if dataclass.kws.unsafe_hash || (dataclass.kws.eq && dataclass.kws.frozen) {
                     HashAction::Synthesize
                 } else if dataclass.kws.eq {
@@ -834,7 +782,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         errors: &ErrorCollector,
     ) -> DataclassFieldKeywords {
         let mut map = TypeMap::new();
-        let alias_keyword = &dataclass_metadata.alias_keyword;
+        let pydantic = dataclass_metadata.kind.pydantic();
+        let alias_keyword = if pydantic.is_some() {
+            &VALIDATION_ALIAS
+        } else {
+            &DataclassFieldKeywords::ALIAS
+        };
+        let init_by_alias = pydantic.is_none_or(|p| p.validation_flags.validate_by_alias());
         for kw in args.keywords.iter() {
             if let Some(name) = &kw.arg {
                 map.0
@@ -857,11 +811,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             &DataclassFieldKeywords::ALIAS
         };
-        let pydantic_unknown_validation_alias = alias_keyword == &VALIDATION_ALIAS
+        let pydantic_unknown_validation_alias = pydantic.is_some()
             && ((map.is_set(effective_alias_keyword)
                 && map.get_string(effective_alias_keyword).is_none())
                 || args.keywords.iter().any(|kw| kw.arg.is_none()));
-        let mut alias = if dataclass_metadata.init_defaults.init_by_alias {
+        let mut alias = if init_by_alias {
             map.get_string(alias_keyword)
                 .or_else(|| map.get_string(&DataclassFieldKeywords::ALIAS))
                 .map(Name::new)
@@ -907,28 +861,23 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 func,
                 args,
                 errors,
-                if dataclass_metadata.init_defaults.init_by_alias {
-                    Some(alias_keyword)
-                } else {
-                    None
-                },
+                init_by_alias.then_some(alias_keyword),
                 &mut init,
                 &mut kw_only,
                 &mut alias,
             );
         }
         if alias.is_none() {
-            alias = dataclass_metadata
-                .init_defaults
-                .alias_generator
-                .as_ref()
+            alias = pydantic
+                .and_then(|p| p.alias_generator.as_ref())
                 .map(|generator| Name::new(generator.generate(field_name.as_str())));
         }
         DataclassFieldKeywords {
             init: init.unwrap_or(true),
             default,
             kw_only,
-            init_by_name: dataclass_metadata.init_defaults.init_by_name || alias.is_none(),
+            init_by_name: pydantic.is_some_and(|p| p.validation_flags.validate_by_name())
+                || alias.is_none(),
             init_by_alias: alias,
             pydantic_unknown_validation_alias,
             pydantic_unchecked_metadata: false,
@@ -1161,7 +1110,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 &self.error_swallower(),
             ));
         }
-        if dataclass_metadata.default_can_be_positional
+        // Only attrs and Pydantic field specifiers take a positional default.
+        if !matches!(dataclass_metadata.kind, DataclassKind::Dataclass { .. })
             && let Some(default_expr) = args.args.first()
             && !matches!(default_expr, EllipsisLiteral(_))
         {
@@ -1244,11 +1194,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 (DataclassMember::Field(field, mut keywords), _)
                 | (DataclassMember::InitVar(field, mut keywords), true) => {
                     if keywords.init_by_alias.is_none()
-                        && let Some(generator) = dataclass.init_defaults.alias_generator.as_ref()
+                        && let Some(pydantic) = dataclass.kind.pydantic()
+                        && let Some(generator) = &pydantic.alias_generator
                     {
                         keywords.init_by_alias = Some(Name::new(generator.generate(name.as_str())));
                         keywords.init_by_name =
-                            keywords.init_by_name || dataclass.init_defaults.init_by_name;
+                            keywords.init_by_name || pydantic.validation_flags.validate_by_name();
                     }
                     if keywords.kw_only.is_none() {
                         // kw_only hasn't been explicitly set on the field.
@@ -1315,10 +1266,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         &self,
         cls: &Class,
         dataclass: &DataclassMetadata,
-        strict_default: bool,
-        param_type_transform: &dyn Fn(Type) -> Type,
-        force_optional: bool,
-        converter_table: ConverterMap,
         kw_only_by_class: &SmallMap<Class, SmallSet<Name>>,
         errors: &ErrorCollector,
     ) -> ClassSynthesizedField {
@@ -1335,19 +1282,26 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Pydantic models (BaseModel/RootModel/BaseSettings) do not honor `Field(init=False)`:
         // the field still appears in the validator-driven `__init__`.
         // Pydantic dataclasses and stdlib/attrs dataclasses follow the behavior of built-in dataclasses.
-        let metadata = self.get_metadata_for_class(cls);
-        let init_arg_should_be_ignored = matches!(
-            metadata.pydantic_model_kind(),
-            Some(
-                PydanticModelKind::BaseModel
-                    | PydanticModelKind::RootModel
-                    | PydanticModelKind::BaseSettings
-            )
-        );
+        let init_arg_should_be_ignored =
+            matches!(dataclass.kind, DataclassKind::PydanticModel { .. });
+        // For BaseSettings, all fields are treated as having defaults
+        // since they can be populated from environment variables.
+        let force_optional =
+            dataclass.kind.pydantic_model_kind() == Some(PydanticModelKind::BaseSettings);
+        // A Pydantic model also accepts the inner type of a RootModel field.
+        let param_type_transform = |ty: Type| {
+            if dataclass.kind.is_pydantic()
+                && let Some(root_type) = self.extract_root_model_inner_type(&ty)
+            {
+                self.union(ty, root_type)
+            } else {
+                ty
+            }
+        };
         let mut params = vec![self_param];
         let mut has_seen_default = false;
         for (name, field, field_flags) in self.iter_fields(cls, dataclass, true, kw_only_by_class) {
-            let strict = field_flags.strict.unwrap_or(strict_default);
+            let strict = field_flags.strict.unwrap_or(dataclass.kws.strict);
             if field_flags.init || init_arg_should_be_ignored {
                 let has_default = force_optional
                     || field_flags.default.is_some()
@@ -1403,7 +1357,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let converter_param = if dataclass
                     .pydantic_field_accepts_any_input(&name, Some(&field_flags))
                     || (strict
-                        && metadata.is_pydantic_model()
+                        && dataclass.kind.is_pydantic()
                         && field_flags.converter_param.is_none()
                         && self.pydantic_type_has_custom_schema(&field.ty()))
                 {
@@ -1414,8 +1368,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 {
                     Some(ty)
                 } else if dataclass.is_pydantic_lax_field(&name, &field_flags) {
-                    converter_table.get(&field.ty()).cloned()
-                } else if metadata.is_pydantic_model() && field_flags.converter_param.is_none() {
+                    Some(self.expand_type_for_lax_mode(&field.ty()))
+                } else if dataclass.kind.is_pydantic() && field_flags.converter_param.is_none() {
                     // Pydantic validates against the field annotation, not the descriptor's
                     // setter. Strict checking retains the annotation's generic arguments.
                     Some(field.ty())
@@ -1451,7 +1405,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         is_kw_only,
                         strict,
                         converter_param.clone(),
-                        param_type_transform,
+                        &param_type_transform,
                     ));
                 }
                 if let Some(alias) = &field_flags.init_by_alias {
@@ -1462,7 +1416,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         is_kw_only,
                         strict,
                         converter_param,
-                        param_type_transform,
+                        &param_type_transform,
                     ));
                 }
             }

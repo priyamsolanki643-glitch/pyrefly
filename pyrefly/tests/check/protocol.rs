@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use pyrefly_config::base::Preset;
 use pyrefly_python::sys_info::PythonVersion;
 
 use crate::test::util::TestEnv;
@@ -19,6 +20,101 @@ class ProxyMethod[T]: ...
 "#,
     )
 }
+
+// Checking P assumes that A implements P, so Q succeeds recursively. R then reuses
+// that success. Neither may escape the failure at z when we try the next union arm.
+testcase!(
+    test_protocol_transitive_assumption_rollback,
+    r#"
+from __future__ import annotations
+from typing import Protocol
+
+class P(Protocol):
+    def b(self) -> Q: ...
+    def c(self) -> R: ...
+    def z(self) -> int: ...
+class Q(Protocol):
+    def a(self) -> P: ...
+class R(Protocol):
+    def b(self) -> Q: ...
+class A:
+    def a(self) -> A: return self
+    def b(self) -> A: return self
+    def c(self) -> A: return self
+    def z(self) -> str: return ""
+
+def foo(x: A) -> None:
+    y: P | R = x  # E: is not assignable to
+"#,
+);
+
+// A provisional success for Q can also produce a provisional failure for R.
+// Under the assumption, f matches the first tuple and infers T = int. Without
+// it, only the second tuple matches, giving T = A as required by R.
+testcase!(
+    test_protocol_transitive_assumption_negative_result,
+    r#"
+from __future__ import annotations
+from typing import Protocol
+
+class P(Protocol):
+    def b(self) -> Q: ...
+    def c(self) -> R: ...
+    def z(self) -> int: ...
+class Q(Protocol):
+    def a(self) -> P: ...
+class R(Protocol):
+    def f(self, x: tuple[A, int]) -> A: ...
+class A:
+    def a(self) -> A: ...
+    def b(self) -> A: ...
+    def c(self) -> A: ...
+    def z(self) -> str: ...
+    def f[T](self, x: tuple[Q, T] | tuple[T, int]) -> T: ...
+
+def foo(x: A) -> None:
+    y: P | R = x
+"#,
+);
+
+// Checking B.m against its `self` type R asks whether X implements P again, which assumes that
+// foo matches. The first arm of bar's return type then assumes that G implements S, and fails.
+// Rolling that arm back must not lose track of the assumption about foo, which fails at z.
+testcase!(
+    test_protocol_outside_assumption_survives_rollback,
+    r#"
+from __future__ import annotations
+from typing import Any, Protocol, overload
+
+class P(Protocol):
+    @property
+    def foo(self) -> Q: ...
+    def bar(self) -> tuple[S, str] | tuple[object, int]: ...
+class Q(Protocol):
+    def m(self) -> int: ...
+    def z(self) -> int: ...
+class R(Protocol):
+    def n(self) -> S: ...
+class S(Protocol):
+    def k(self) -> P: ...
+class G[T]:
+    def k(self) -> X: ...
+class X:
+    def __getattr__(self, name: str) -> B: ...
+    def bar[T](self) -> tuple[G[T], int]: ...
+class B:
+    @overload
+    def m(self: R) -> int: ...
+    @overload
+    def m(self) -> str: ...
+    def m(self) -> Any: ...
+    def n[T](self) -> G[T]: ...
+    def z(self) -> str: ...
+
+def f(x: X) -> None:
+    y: P = x  # E: `X` is not assignable to `P`
+"#,
+);
 
 testcase!(
     test_protocol,
@@ -470,8 +566,8 @@ assert_type(GradualCallableTarget()(1, "two", three=3), Any)
 );
 
 testcase!(
-    test_proxy_method_callable_attribute_target_strict_override,
-    proxy_method_env().enable_strict_callable_subtyping(),
+    test_proxy_method_callable_attribute_target_literal_variadic_override,
+    proxy_method_env(),
     r#"
 from typing import Any, Callable, assert_type
 from shape_extensions import ProxyMethod
@@ -487,7 +583,7 @@ assert_type(AttributeChild()(1), str)
 
 class MethodBase:
     __call__: ProxyMethod["forward"]
-    def forward(self, *args: Any, **kwargs: Any) -> Any: ...
+    def forward(self, *args: object, **kwargs: object) -> Any: ...
 
 class MethodChild(MethodBase):
     def forward(self, x: int) -> str: ...  # E: overrides parent class `MethodBase` in an inconsistent manner
@@ -1056,10 +1152,13 @@ f(B())  # E: Argument `B` is not assignable to parameter `x` with type `Hashable
 testcase!(
     test_protocol_instantiation,
     r#"
-from typing import Protocol
+from typing import Protocol, TypeAlias
 class A(Protocol):
     pass
 a: A = A()  # E: Cannot instantiate `A` because it is a protocol
+
+AliasA: TypeAlias = A
+a = AliasA()  # E: Cannot instantiate `A` because it is a protocol
 
 class B(A):
     pass
@@ -1240,6 +1339,129 @@ class C:
 
 p: P = C()
     "#,
+);
+
+// B.bar's return type is inferred while A is being checked against HasFoo, which fails later, at
+// `baz`. That unfinished check must not decide the overload.
+testcase!(
+    test_protocol_getattr_inference_during_check,
+    r#"
+from typing import Any, Protocol, assert_type, overload
+
+class HasBar(Protocol):
+    def bar(self) -> int: ...
+    def baz(self) -> int: ...
+class HasFoo(Protocol):
+    @property
+    def foo(self) -> HasBar: ...
+class A:
+    def __getattr__(self, name: str) -> "B": ...
+
+@overload
+def f(x: HasFoo) -> int: ...
+@overload
+def f(x: object) -> str: ...
+def f(x) -> Any: ...
+
+def g() -> None:
+    x: HasFoo = A()  # E: `A` is not assignable to `HasFoo`
+
+class B:
+    def bar(self):
+        return f(A())
+    def baz(self) -> str: ...
+
+assert_type(B().bar(), str)
+"#,
+);
+
+fn env_overloaded_protocol_self() -> TestEnv {
+    TestEnv::one(
+        "foo",
+        r#"
+from typing import Any, Protocol, overload
+
+class HasNum(Protocol):
+    def num(self) -> int: ...
+class HasBar(Protocol):
+    def bar(self) -> HasNum: ...
+    def baz(self) -> int: ...
+class HasFoo(Protocol):
+    def foo(self) -> int: ...
+
+@overload
+def f(x: HasFoo) -> int: ...
+@overload
+def f(x: object) -> str: ...
+def f(x) -> Any: ...
+
+class A:
+    @overload
+    def foo(self: HasBar) -> int: ...
+    @overload
+    def foo(self) -> str: ...
+    def foo(self) -> Any: ...
+    def bar(self) -> "B": ...
+    def baz(self) -> str: ...
+class B:
+    def num(self):
+        return f(A())
+"#,
+    )
+}
+
+// The same for the check of A against the `self` type of an overload.
+testcase!(
+    test_protocol_overload_self_inference_during_check,
+    env_overloaded_protocol_self(),
+    r#"
+from typing import assert_type
+from foo import A, B, HasFoo
+
+x: HasFoo = A()  # E: `A` is not assignable to `HasFoo`
+assert_type(B().num(), str)
+"#,
+);
+
+fn env_getattr_inference_cycle() -> TestEnv {
+    TestEnv::one(
+        "foo",
+        r#"
+from typing import Any, Protocol, overload
+
+class HasBar(Protocol):
+    def bar(self) -> int: ...
+class HasFoo(Protocol):
+    @property
+    def foo(self) -> HasBar: ...
+class A:
+    def __getattr__(self, name: str) -> "B": ...
+
+@overload
+def f(x: HasFoo) -> int: ...
+@overload
+def f(x: object) -> str: ...
+def f(x) -> Any: ...
+
+class B:
+    def bar(self):
+        return f(A())
+"#,
+    )
+}
+
+// Whether A implements HasFoo depends on B.bar's return type, which depends on whether A implements
+// HasFoo. The answer must be the same whether we start with the check, as here, or with B.bar.
+testcase!(
+    test_protocol_getattr_inference_cycle,
+    env_getattr_inference_cycle(),
+    r#"
+from typing import assert_type
+from foo import A, B, HasFoo
+
+x: HasFoo = A()  # E: `A` is not assignable to `HasFoo`
+assert_type(B().bar(), str)
+"#,
 );
 
 // Python does not consult `__getattr__` for `+`, so `C` does not implement `HasAdd`. pyright agrees;
@@ -2407,7 +2629,7 @@ assert_type(Child.plain(), int)
 assert_type(Child.make(1), int)
 # Only the first overload accepts `Child`; `Child` does not implement `Q`.
 assert_type(Child.pick(1), int)
-Child.needs_q(1)  # E: Argument `type[Child]` is not assignable to parameter `cls` with type `type[Q]`
+Child.needs_q(1)  # E: No matching overload found for function `P.needs_q` with receiver `type[Child]`
     "#,
 );
 
@@ -2966,6 +3188,38 @@ def g(a: Arr[float, str]) -> HasM:
 );
 
 testcase!(
+    test_protocol_self_bound_violation,
+    r#"
+from typing import Protocol, assert_type, overload
+
+class A: ...
+class B: ...
+
+class HasM[T](Protocol):
+    def m(self) -> T: ...
+
+def get[T](x: HasM[T]) -> T: ...
+
+class Plain[T]:
+    def m[S: A](self: "Plain[S]") -> S: ...
+
+class Overloaded[T]:
+    @overload
+    def m[S: A](self: "Overloaded[S]") -> S: ...
+    @overload
+    def m(self) -> int: ...
+    def m(self) -> object: ...
+
+def f(plain_a: Plain[A], plain_b: Plain[B], overloaded_a: Overloaded[A], overloaded_b: Overloaded[B]) -> None:
+    assert_type(get(plain_a), A)
+    x: HasM[B] = plain_b  # E: not assignable
+    assert_type(get(overloaded_a), A)
+    # `B` violates the bound of `S`, so only the second overload applies.
+    assert_type(get(overloaded_b), int)
+"#,
+);
+
+testcase!(
     test_nested_function_default_is_checked,
     r#"
 from typing import Protocol
@@ -3061,4 +3315,94 @@ class Wide:
 c: Proto = Narrow()  # E: `Narrow` is not assignable to `Proto`
 d: Proto = Wide()
     "#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5952
+// Per the typing spec, `*args: Any, **kwargs: Any` in a protocol method means any parameter
+// signature (equivalent to `...`), so `strict` and `all` presets must still accept concrete
+// implementations such as django-stubs' `_Resolvable`.
+testcase!(
+    test_protocol_gradual_variadic_method_strict_preset,
+    TestEnv::new().with_preset(Preset::Strict),
+    r#"
+from typing import Any, Protocol, Self
+
+class _Resolvable(Protocol):
+    def resolve_expression(self, *args: Any, **kwargs: Any) -> object: ...
+
+class Value:
+    def resolve_expression(
+        self,
+        query: Any | None = None,
+        allow_joins: bool = True,
+        reuse: set[str] | None = None,
+        summarize: bool = False,
+        for_save: bool = False,
+    ) -> Self:
+        return self
+
+def annotate(*args: _Resolvable, **kwargs: _Resolvable) -> None: ...
+
+annotate(foo=Value())
+"#,
+);
+
+testcase!(
+    test_protocol_gradual_variadic_method_all_preset,
+    TestEnv::new().with_preset(Preset::All),
+    r#"
+from typing import Any, Protocol, Self
+
+class _Resolvable(Protocol):
+    def resolve_expression(self, *args: Any, **kwargs: Any) -> object: ...  # pyrefly: ignore[explicit-any]
+
+class Value:
+    def resolve_expression(
+        self,
+        query: object | None = None,
+        allow_joins: bool = True,
+        reuse: set[str] | None = None,
+        summarize: bool = False,
+        for_save: bool = False,
+    ) -> Self:
+        return self
+
+def annotate(*args: _Resolvable, **kwargs: _Resolvable) -> None: ...
+
+annotate(foo=Value())
+"#,
+);
+
+// While `other` is matched against `CanGe[R]`, a protocol check in that argument's context can
+// fail where it succeeds elsewhere. The cross-call cache must not reuse that failure for a later
+// overload.
+testcase!(
+    test_protocol_failure_in_argument_context_is_not_reused,
+    r#"
+from typing import Any, Protocol, overload, assert_type
+
+class P(Protocol):
+    def m(self) -> None: ...
+
+class CanGe[R](Protocol):
+    def __ge__(self, other: "A", /) -> R: ...
+
+class A:
+    def m(self) -> None: ...
+
+    @overload
+    def __le__[R](self, other: CanGe[R], /) -> R: ...
+    @overload
+    def __le__(self, other: P, /) -> bool: ...
+    def __le__(self, other: Any, /) -> Any: ...
+
+    @overload
+    def __ge__[R](self, other: CanGe[R], /) -> R: ...
+    @overload
+    def __ge__(self, other: P, /) -> bool: ...
+    def __ge__(self, other: Any, /) -> Any: ...
+
+def f(x: A) -> None:
+    assert_type(x <= x, bool)
+"#,
 );

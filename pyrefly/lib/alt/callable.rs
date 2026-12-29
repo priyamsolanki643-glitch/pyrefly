@@ -21,6 +21,7 @@ use pyrefly_types::callable::Required;
 use pyrefly_types::dimension::Int;
 use pyrefly_types::env::TypeEnv;
 use pyrefly_types::function::FunctionKind;
+use pyrefly_types::known_function::KnownFunction;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::literal::LitStyle;
 use pyrefly_types::quantified::Quantified;
@@ -1188,7 +1189,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let mut ty = x.infer(self, errors);
                 self.expand_mut(&mut ty);
                 // This can either be `P.args` or `tuple[Any, ...]`
-                matches!(&ty, Type::Args(q2) if &**q2 == q)
+                matches!(&ty, Type::Args(q2) if q2 == q)
                     || self.is_subset_eq(&ty, &self.heap.mk_unbounded_tuple(self.heap.mk_never()))
             }
             _ => false,
@@ -1204,7 +1205,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let mut ty = x.value.infer(self, errors);
         self.expand_mut(&mut ty);
         // This can either be `P.kwargs` or `dict[str, Any]`
-        matches!(&ty, Type::Kwargs(q2) if &**q2 == q)
+        matches!(&ty, Type::Kwargs(q2) if q2 == q)
             || self.is_subset_eq(
                 &ty,
                 &self.heap.mk_class_type(self.stdlib.dict(
@@ -1404,9 +1405,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Returns `Err(q)` when the Var resolved to a quantified ParamSpec `q`
         // (forwarding case), meaning the caller should validate that the
         // remaining args are `*P.args` / `**P.kwargs` and stop matching.
-        let var_to_rparams = |var,
-                              positional_index: usize|
-         -> Result<Vec<&Param>, Box<Quantified>> {
+        let var_to_rparams = |var, positional_index: usize| -> Result<Vec<&Param>, Quantified> {
             // The prefix is already matched. Do not replay a tail that may still contain
             // arguments for the prefix (for example, a splat spanning its last parameter).
             let prefix = params.items();
@@ -1602,8 +1601,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             // iteration slot. Validate the matched element before discarding
                             // splat types; the callable/sentinel overload is unaffected.
                             if params.items().len() == 1
-                                && matches!(callable_name, Some(FunctionKind::Def(func))
-                                    if func.has_toplevel_qname(self, "builtins", "iter"))
+                                && callable_name.is_some_and(|kind| kind.is(KnownFunction::Iter))
                                 && let Some(arg_ty) = &arg_ty
                             {
                                 for member in arg_ty.as_unions() {
@@ -2218,7 +2216,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         seen_names.insert(&id.id, (*ty, origin.clone(), true));
                         hint = Some((origin.clone(), *ty));
                         has_matching_param = true;
-                    } else if matches!(callable_name, Some(FunctionKind::DataclassTransform))
+                    } else if callable_name
+                        .is_some_and(|kind| kind.is(KnownFunction::TypingDataclassTransform))
                         || kwargs.is_none_or(|(_, ty)| ty.is_none())
                     {
                         unexpected_keyword_error(&id.id, id.range);
@@ -2842,6 +2841,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let mp = targs
                 .iter_paired()
                 .filter(|(_, ty)| matches!(ty, Type::Var(v) if qs.vars().contains(v)))
+                .map(|(param, ty)| (param.id(), ty))
                 .collect();
             callable.params.visit_mut(&mut |t| t.subst_mut(&mp));
             if let Some(obj) = self_obj.as_mut() {

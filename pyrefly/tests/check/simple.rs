@@ -1053,18 +1053,29 @@ assert_type(0 if derp() else 1, Literal[0] | Literal[1])
 testcase!(
     test_raise,
     r#"
-def test_raise(exception_or_none: BaseException | None) -> None:
-    raise
-    raise None  # E: This code is unreachable # E: expected `BaseException`
-    raise BaseException
-    raise BaseException()
-    raise 42  # E: expected `BaseException`
-    raise BaseException from None
-    raise BaseException() from None
-    raise BaseException() from BaseException
-    raise BaseException() from BaseException()
-    raise BaseException() from 42   # E: expected `BaseException` or `None`
-    raise BaseException() from exception_or_none
+def test_raise(exception_or_none: BaseException | None, n: int) -> None:
+    if n == 0:
+        raise
+    elif n == 1:
+        raise None  # E: expected `BaseException`
+    elif n == 2:
+        raise BaseException
+    elif n == 3:
+        raise BaseException()
+    elif n == 4:
+        raise 42  # E: expected `BaseException`
+    elif n == 5:
+        raise BaseException from None
+    elif n == 6:
+        raise BaseException() from None
+    elif n == 7:
+        raise BaseException() from BaseException
+    elif n == 8:
+        raise BaseException() from BaseException()
+    elif n == 9:
+        raise BaseException() from 42   # E: expected `BaseException` or `None`
+    else:
+        raise BaseException() from exception_or_none
 "#,
 );
 
@@ -1267,39 +1278,105 @@ def f(x: Iterable[int]):
 testcase!(
     test_iterable_subclass_overrides_iter,
     r#"
-from typing import Iterable, Iterator, assert_type
+from typing import Generator, Iterable, Iterator, assert_type
 class B(Iterable[object]):
     def __iter__(self) -> Iterator[int]: ...
 def f(b: B):
     for y in b:
         assert_type(y, int)
+    assert_type([*b], list[int])
+    assert_type({*b}, set[int])
+    assert_type((*b,), tuple[int, ...])
+    x1: list[float] = [*b]
+    x2: set[float] = {*b}
+def g(b: B) -> Generator[int, None, None]:
+    yield from b
+def h(b: B):
+    yield from b
+assert_type(h(B()), Generator[int, object, None])
+"#,
+);
+
+testcase!(
+    test_unpack_union_with_empty_tuple,
+    r#"
+from typing import assert_type
+def f(xs: tuple[int] | tuple[()], ys: list[str], c: bool):
+    assert_type([*xs], list[int])
+    assert_type({*ys, *(ys if c else ())}, set[str])
+    assert_type((*ys, *(ys if c else ())), tuple[str, ...])
+"#,
+);
+
+testcase!(
+    test_tuple_subclass_overrides_iter,
+    r#"
+from typing import Iterator, assert_type
+class T(tuple[int, str]):
+    def __iter__(self) -> Iterator[int]: ...
+def f(t: T):
+    for x in t:
+        assert_type(x, int)
+    assert_type((*t,), tuple[int, ...])
+    assert_type([*t], list[int])
+"#,
+);
+
+testcase!(
+    test_iter_returning_iterator_subclass_overrides_next,
+    r#"
+from typing import Iterator, assert_type
+class It(Iterator[object]):
+    def __next__(self) -> int: ...
+class C:
+    def __iter__(self) -> It: ...
+def f(c: C, it: It):
+    for x in c:
+        assert_type(x, int)
+    # `It` inherits `__iter__` from `Iterator[object]`, so iterating it directly gives `object`.
+    for y in it:
+        assert_type(y, object)
 "#,
 );
 
 // Iterating an `EnumMeta` value iterates the enum class. Typeshed annotates `self` on
-// `EnumMeta.__iter__` as `type[...]`, which an `EnumMeta` instance does not match.
+// `EnumMeta.__iter__` as `type[_EnumMemberT]`, and an `EnumMeta` value is a `type[object]`.
 testcase!(
     test_iterate_enum_meta_value,
     r#"
 import enum
+from typing import assert_type
 def f(m: enum.EnumMeta):
     for x in m:
-        pass
+        assert_type(x, object)
 "#,
 );
 
 // An `__iter__` that returns something that isn't an iterator, as some local stubs declare.
-// Iteration falls back to `__getitem__`.
+// As at runtime, a class that has `__iter__` doesn't fall back to `__getitem__`.
 testcase!(
-    test_iter_returning_non_iterator_falls_back_to_getitem,
+    test_iter_returning_non_iterator_is_not_iterable,
     r#"
-from typing import Any, assert_type
+from typing import Any
 class Arr[T]:
     def __getitem__(self, key: Any) -> T: ...
     def __iter__(self) -> "Arr[T]": ...
 def f(a: Arr[float]):
-    for x in a:
-        assert_type(x, float)
+    for x in a:  # E: Type `Arr[float]` is not iterable
+        pass
+"#,
+);
+
+testcase!(
+    test_metaclass_iter_returning_non_iterator_through_type_var,
+    r#"
+class Meta(type):
+    def __getitem__(cls, key: int) -> int: ...
+    def __iter__(cls) -> int: ...
+class C(metaclass=Meta): ...
+def f[T: C](t: type[T]):
+    for x in t:  # E: Type `type[C]` is not iterable
+        pass
 "#,
 );
 
@@ -1518,7 +1595,7 @@ def test(
     consume(*bad)  # E: Type `NotIterable` is not iterable
 
 def bound[T: NotIterable](value: T) -> T:
-    for item in value:  # E: Type `NotIterable` is not iterable
+    for item in value:  # E: Type `T` is not iterable
         pass
     iter(value)  # E: is not iterable
     return value
@@ -2085,6 +2162,14 @@ if sys.platform == "w":  # E: Parse # E: Parse # E: Parse # E: Could not find na
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/6000
+testcase!(
+    test_syntax_error_walrus_in_invalid_ann_assign_target,
+    r#"
+(>:(x:=  # E: Parse # E: Parse # E: Parse # E: Parse
+"#,
+);
+
 testcase!(
     test_syntax_error_empty_decorator_slice,
     r#"
@@ -2632,6 +2717,92 @@ class C:
 def test(o: C):
     if o: # should not fail
         pass
+"#,
+);
+
+// https://github.com/pyrefly-org/pyrefly/issues/5961
+testcase!(
+    test_dunder_bool_bad_return_type,
+    r#"
+class ReturnsInt:
+    def __bool__(self) -> int:  # E: `ReturnsInt.__bool__` should return `bool`, not `int`
+        return 1
+
+class ReturnsStr:
+    def __bool__(self) -> str:  # E: `ReturnsStr.__bool__` should return `bool`, not `str`
+        return ""
+
+class ReturnsOptional:
+    def __bool__(self) -> bool | None:  # E: should return `bool`, not `bool | None`
+        return None
+
+# The error is on the definition only, not on each use.
+if ReturnsInt(): ...
+x = bool(ReturnsInt())
+
+# A subclass that inherits a bad `__bool__` is not reported again.
+class Child(ReturnsInt):
+    pass
+"#,
+);
+
+testcase!(
+    test_dunder_bool_good_return_type,
+    r#"
+from typing import Any, Literal, NoReturn, Never
+
+class ReturnsBool:
+    def __bool__(self) -> bool:
+        return True
+
+class ReturnsLiteral:
+    def __bool__(self) -> Literal[False]:
+        return False
+
+class ReturnsAny:
+    def __bool__(self) -> Any:
+        return 1
+
+class ReturnsNever:
+    def __bool__(self) -> Never:
+        raise Exception()
+
+class ReturnsNoReturn:
+    def __bool__(self) -> NoReturn:
+        raise Exception()
+
+class Unannotated:
+    def __bool__(self):
+        return True
+
+# A subclass that inherits `__bool__` is not reported again.
+class Child(ReturnsBool):
+    pass
+"#,
+);
+
+testcase!(
+    test_dunder_bool_return_type_not_a_method,
+    r#"
+from typing import Callable, TypedDict
+
+def returns_int() -> int:
+    return 1
+
+# A property: Python calls whatever the getter returns, so this check does not apply.
+class PropertyBool:
+    @property
+    def __bool__(self) -> Callable[[], bool]:
+        return lambda: True
+
+# Instance attributes are never used for `bool()` or truthiness tests.
+class InstanceBool:
+    def __init__(self) -> None:
+        self.__bool__ = returns_int
+
+# A TypedDict key named `__bool__` is a dictionary entry, not a method.
+class TD(TypedDict):
+    __bool__: Callable[[], int]
 "#,
 );
 
@@ -3605,7 +3776,7 @@ def f(lists: list[list[int]], sets: list[set[str]], dicts: list[dict[str, bytes]
     x: list[object] = [*l for l in lists]
     y: dict[str, object] = {**d for d in dicts}
     z: dict[Literal["a"], int] = {**{"a": 1} for _ in lists}
-    [*1 for _ in lists]  # E: Expected an iterable, got `int`
+    [*1 for _ in lists]  # E: Expected an iterable, got `Literal[1]`
     {**1 for _ in lists}  # E: Expected a mapping, got Literal[1]
 async def g(lists: AsyncIterable[list[int]]):
     assert_type((*l async for l in lists), AsyncGenerator[int, None])

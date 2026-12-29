@@ -294,10 +294,12 @@ pub(crate) fn special_import_form(args: &[Expr]) -> SpecialImportForm<'_> {
     }
 }
 
-fn special_type_var_kind(special: SpecialExport) -> Option<QuantifiedKind> {
+fn legacy_tparam_kind(special: SpecialExport) -> Option<QuantifiedKind> {
     match special {
         SpecialExport::TypeVar => Some(QuantifiedKind::TypeVar),
         SpecialExport::IntVar => Some(QuantifiedKind::IntVar),
+        SpecialExport::ParamSpec => Some(QuantifiedKind::ParamSpec),
+        SpecialExport::TypeVarTuple => Some(QuantifiedKind::TypeVarTuple),
         _ => None,
     }
 }
@@ -1110,7 +1112,24 @@ impl<'a> BindingsBuilder<'a> {
         );
     }
 
-    fn assign_type_var(&mut self, name: &ExprName, call: &mut ExprCall, kind: QuantifiedKind) {
+    fn assign_legacy_tparam(&mut self, name: &ExprName, call: &mut ExprCall, kind: QuantifiedKind) {
+        if matches!(kind, QuantifiedKind::TypeVar | QuantifiedKind::IntVar) {
+            self.ensure_type_var_args(call);
+        } else {
+            self.ensure_type_var_tuple_and_param_spec_args(call);
+        }
+        let decl = self.legacy_tparam_decl(name, call, kind);
+        self.bind_static_assignment(name, |ann| {
+            Binding::LegacyTParam(Box::new((
+                ann,
+                Ast::expr_name_identifier(name.clone()),
+                Box::new(call.clone()),
+                decl,
+            )))
+        })
+    }
+
+    fn ensure_type_var_args(&mut self, call: &mut ExprCall) {
         // Type var declarations are static types only; skip them for first-usage type inference.
         let static_type_usage = &mut Usage::Static(StaticUsage::Value, Evaluation::Eager);
         self.ensure_expr(&mut call.func, static_type_usage);
@@ -1151,16 +1170,6 @@ impl<'a> BindingsBuilder<'a> {
                 self.ensure_expr(&mut kw.value, static_type_usage);
             }
         }
-        let decl = self.legacy_tparam_decl(name, call, kind);
-        self.bind_static_assignment(name, |ann| {
-            Binding::TypeVar(Box::new((
-                ann,
-                Ast::expr_name_identifier(name.clone()),
-                Box::new(call.clone()),
-                kind,
-                decl,
-            )))
-        })
     }
 
     /// The declaration of the legacy type variable declared by `name = call`. Its bound or
@@ -1285,32 +1294,6 @@ impl<'a> BindingsBuilder<'a> {
         };
         self.metadata
             .push_declaration(DeclarationId::new(path), row)
-    }
-
-    fn assign_param_spec(&mut self, name: &ExprName, call: &mut ExprCall) {
-        self.ensure_type_var_tuple_and_param_spec_args(call);
-        let decl = self.legacy_tparam_decl(name, call, QuantifiedKind::ParamSpec);
-        self.bind_static_assignment(name, |ann| {
-            Binding::ParamSpec(Box::new((
-                ann,
-                Ast::expr_name_identifier(name.clone()),
-                Box::new(call.clone()),
-                decl,
-            )))
-        })
-    }
-
-    fn assign_type_var_tuple(&mut self, name: &ExprName, call: &mut ExprCall) {
-        self.ensure_type_var_tuple_and_param_spec_args(call);
-        let decl = self.legacy_tparam_decl(name, call, QuantifiedKind::TypeVarTuple);
-        self.bind_static_assignment(name, |ann| {
-            Binding::TypeVarTuple(Box::new((
-                ann,
-                Ast::expr_name_identifier(name.clone()),
-                Box::new(call.clone()),
-                decl,
-            )))
-        })
     }
 
     fn assign_sentinel(&mut self, name: &ExprName, call: &mut ExprCall) {
@@ -1757,8 +1740,8 @@ impl<'a> BindingsBuilder<'a> {
                         let Expr::Call(call) = &mut *x.value else {
                             unreachable!("the value is the call matched above")
                         };
-                        if let Some(kind) = special_type_var_kind(special) {
-                            self.assign_type_var(name, call, kind);
+                        if let Some(kind) = legacy_tparam_kind(special) {
+                            self.assign_legacy_tparam(name, call, kind);
                             return;
                         }
                         if special == SpecialExport::ClassMethod
@@ -1772,16 +1755,8 @@ impl<'a> BindingsBuilder<'a> {
                             self.infer_classmethod_receiver(&name.id);
                         }
                         match special {
-                            SpecialExport::ParamSpec => {
-                                self.assign_param_spec(name, call);
-                                return;
-                            }
                             SpecialExport::TypeAliasType => {
                                 self.assign_type_alias_type(name, call);
-                                return;
-                            }
-                            SpecialExport::TypeVarTuple => {
-                                self.assign_type_var_tuple(name, call);
                                 return;
                             }
                             SpecialExport::Sentinel | SpecialExport::BuiltinsSentinel => {
@@ -1946,19 +1921,9 @@ impl<'a> BindingsBuilder<'a> {
                                     &mut x.annotation,
                                     AnnAssignHasValue::Yes,
                                 );
-                                if let Some(kind) = special_type_var_kind(special) {
-                                    self.assign_type_var(&name, call, kind);
-                                } else {
-                                    match special {
-                                        SpecialExport::ParamSpec => {
-                                            self.assign_param_spec(&name, call);
-                                        }
-                                        SpecialExport::TypeVarTuple => {
-                                            self.assign_type_var_tuple(&name, call);
-                                        }
-                                        _ => unreachable!("filtered by outer match"),
-                                    }
-                                }
+                                let kind =
+                                    legacy_tparam_kind(special).expect("filtered by outer match");
+                                self.assign_legacy_tparam(&name, call, kind);
                                 return;
                             }
                             // Only bare qualifiers (`Final`, `ClassVar`) leave the type to the
@@ -2077,6 +2042,9 @@ impl<'a> BindingsBuilder<'a> {
                             "Subscripts should not be annotated".to_owned(),
                         );
                     }
+                    // Bind the annotation even though we discard it, since definition
+                    // collection scans it for walrus targets.
+                    self.ensure_type(&mut x.annotation, self.annotation_evaluation());
                     // Try and continue as much as we can, by throwing away the type or just binding to error
                     match x.value {
                         Some(value) => self.stmt(
@@ -2695,7 +2663,6 @@ impl<'a> BindingsBuilder<'a> {
                 self.scopes.mark_flow_termination(TerminationKind::Raise);
             }
             Stmt::Try(x) => {
-                self.scopes.enter_try();
                 // Handlers can observe writes made before an exception, not just entry values.
                 self.scopes.clear_relational_facts();
                 // A `finally` body that assigns attributes directly initializes them on the paths
@@ -2792,7 +2759,6 @@ impl<'a> BindingsBuilder<'a> {
                 if has_handlers {
                     self.scopes.exit_try_body();
                 }
-                self.stmts(x.orelse, parent);
                 self.finish_branch();
                 // The `except` clauses see the states where the body may raise.
                 let handler_start = x.handlers.first().and_then(|first| {
@@ -2890,6 +2856,14 @@ impl<'a> BindingsBuilder<'a> {
 
                     self.finish_branch();
                 }
+                // The `else` clause continues the body. It is bound after the `except` clauses,
+                // in source order, so that the class and function bodies are recorded in source
+                // order, and its branch stays first in the join after the statement.
+                if !x.orelse.is_empty() {
+                    self.resume_first_branch();
+                    self.stmts(x.orelse, parent);
+                    self.finish_resumed_branch();
+                }
                 // The `finally` body also sees the states where the body, the `else` clause or an
                 // `except` clause may raise.
                 let raises = has_finally.then(|| self.scopes.finally_raise_paths());
@@ -2953,7 +2927,6 @@ impl<'a> BindingsBuilder<'a> {
                     self.scopes.restore_termination(termination);
                 }
                 self.scopes.exit_finally();
-                self.scopes.exit_try();
             }
             Stmt::Assert(x) => {
                 self.assert(
@@ -2967,6 +2940,9 @@ impl<'a> BindingsBuilder<'a> {
                     // Each module is imported after the names before it are bound.
                     self.scopes.raise_point(Op::Import);
                     let m = ModuleName::from_name(&x.name.id);
+                    if let Some(modules) = &mut self.imported_modules {
+                        modules.push((m, x.name.range));
+                    }
                     let bound_name = x
                         .asname
                         .as_ref()
@@ -3006,7 +2982,6 @@ impl<'a> BindingsBuilder<'a> {
                                 &asname,
                                 ModuleImport {
                                     module: m,
-                                    alias: true,
                                     environment_suite: self.environment_suite,
                                 },
                                 key,
@@ -3059,7 +3034,6 @@ impl<'a> BindingsBuilder<'a> {
                                 },
                                 ModuleImport {
                                     module: m,
-                                    alias: false,
                                     environment_suite: self.environment_suite,
                                 },
                                 key,
@@ -3077,6 +3051,11 @@ impl<'a> BindingsBuilder<'a> {
                     x.level,
                     x.module.as_ref().map(|x| &x.id),
                 ) {
+                    if let Some(modules) = &mut self.imported_modules
+                        && let Some(name) = &x.module
+                    {
+                        modules.push((m, name.range));
+                    }
                     self.bind_module_exports(x, m);
                 } else {
                     self.error(
@@ -3297,7 +3276,7 @@ impl<'a> BindingsBuilder<'a> {
                 self.add_loop_exitpoint(LoopExit::Continue);
             }
             Stmt::IpyEscapeCommand(x) => {
-                if self.module_info.is_notebook() {
+                if self.module_info.source_type().is_ipynb() {
                     // No-op
                 } else {
                     self.error(

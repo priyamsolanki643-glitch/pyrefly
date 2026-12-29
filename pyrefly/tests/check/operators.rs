@@ -58,8 +58,8 @@ Allowed = Literal["a", "b", "c"]
 d: dict[Allowed, int] = {"a": 0, "b": 0}
 e: dict[Allowed, int] = d | {"c": 0}
 d |= {"c": 0}
-bad_key: dict[Allowed, int] = d | {"not-allowed": 0}  # E: `dict[Literal['a', 'b', 'c'] | str, int]` is not assignable to `dict[Allowed, int]`
-bad_value: dict[Allowed, int] = d | {"a": "not-an-int"}  # E: `dict[Literal['a', 'b', 'c'] | str, int | str]` is not assignable to `dict[Allowed, int]`
+bad_key: dict[Allowed, int] = d | {"not-allowed": 0}  # E: `dict[Allowed | str, int]` is not assignable to `dict[Allowed, int]`
+bad_value: dict[Allowed, int] = d | {"a": "not-an-int"}  # E: `dict[Allowed | str, int | str]` is not assignable to `dict[Allowed, int]`
     "#,
 );
 
@@ -2497,5 +2497,14 @@ testcase!(
     r#"
 def f(x: None, n: int) -> None:
     x[n + "a"]  # E: `None` is not subscriptable  # E: `+` is not supported between `int` and `Literal['a']`
+"#,
+);
+
+testcase!(
+    test_incompatible_comparison_of_type_var,
+    TestEnv::new().enable_incompatible_comparison_error(),
+    r#"
+def compare[T: int](x: T, y: str) -> None:
+    x == y  # E: Comparison `==` between incompatible types `T` and `str`
 "#,
 );

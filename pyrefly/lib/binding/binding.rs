@@ -155,7 +155,7 @@ assert_words!(BindingAnnotation, 11);
 assert_words!(BindingClass, 10);
 assert_words!(BindingTParams, 6);
 assert_words!(BindingClassBaseType, 3);
-assert_words!(BindingClassMetadata, 11);
+assert_words!(BindingClassMetadata, 8);
 assert_words!(BindingDjangoRelations, 2);
 assert_bytes!(BindingClassMro, 4);
 assert_bytes!(BindingClassChecks, 4);
@@ -1231,8 +1231,8 @@ pub(crate) enum KeyExpect {
     ImplicitAliasCheck(TextRange),
     /// Validate an implementation's implicit return against its annotation.
     ValidateImplicitReturn(TextRange),
-    /// Check an overload implementation against its overloads.
-    OverloadImplementation(TextRange),
+    /// Check an overload set for consistency among its signatures and with its implementation.
+    OverloadConsistency(TextRange),
     /// Reachability of the code following a `with` whose body ended in a jump.
     GatedSuiteReachability(TextRange),
     /// Reachability of all suites in an `if`/`elif`/`else` chain.
@@ -1257,7 +1257,7 @@ impl Ranged for KeyExpect {
             | KeyExpect::ForwardRefUnion(range)
             | KeyExpect::ImplicitAliasCheck(range)
             | KeyExpect::ValidateImplicitReturn(range)
-            | KeyExpect::OverloadImplementation(range)
+            | KeyExpect::OverloadConsistency(range)
             | KeyExpect::GatedSuiteReachability(range)
             | KeyExpect::BranchSuiteReachability(range) => *range,
         }
@@ -1282,7 +1282,7 @@ impl DisplayWith<Module> for KeyExpect {
             KeyExpect::ForwardRefUnion(r) => ("ForwardRefUnion", r),
             KeyExpect::ImplicitAliasCheck(r) => ("ImplicitAliasCheck", r),
             KeyExpect::ValidateImplicitReturn(r) => ("ValidateImplicitReturn", r),
-            KeyExpect::OverloadImplementation(r) => ("OverloadImplementation", r),
+            KeyExpect::OverloadConsistency(r) => ("OverloadConsistency", r),
             KeyExpect::GatedSuiteReachability(r) => ("GatedSuiteReachability", r),
             KeyExpect::BranchSuiteReachability(r) => ("BranchSuiteReachability", r),
         };
@@ -1564,12 +1564,14 @@ pub(crate) enum BindingExpect {
         has_explicit_return: bool,
         diverges_without_exit: bool,
     },
-    /// Check that a function that follows `@overload` definitions is consistent with them, if it
-    /// is their implementation. This is separate from the function's binding so that the
-    /// overloaded type, which is all that callers see, doesn't depend on the implementation's
-    /// type, which includes its inferred return type.
-    OverloadImplementation {
-        implementation: Idx<KeyDecoratedFunction>,
+    /// If `function` ends an overload set, check the set's signatures against each other and, if
+    /// `function` is their implementation, against it. This is separate from the function's
+    /// binding so that the overloaded type, which is all that callers see, doesn't depend on the
+    /// implementation's type, which includes its inferred return type. It also keeps the checks
+    /// out of an exported answer, which several threads may compute at once, so that each set is
+    /// checked once.
+    OverloadConsistency {
+        function: Idx<KeyDecoratedFunction>,
         predecessor: Idx<Key>,
     },
     /// Expression used in a boolean context (`bool()`, `if`, or `while`)
@@ -1750,13 +1752,13 @@ impl DisplayWith<Bindings> for BindingExpect {
                 ctx.display(*annotation),
                 ctx.display(*implicit_return),
             ),
-            Self::OverloadImplementation {
-                implementation,
+            Self::OverloadConsistency {
+                function,
                 predecessor,
             } => write!(
                 f,
-                "OverloadImplementation({}, {})",
-                ctx.display(*implementation),
+                "OverloadConsistency({}, {})",
+                ctx.display(*function),
                 ctx.display(*predecessor),
             ),
             Self::PrivateAttributeAccess(expectation) => write!(
@@ -2570,6 +2572,8 @@ pub(crate) struct BindingUndecoratedFunction {
     pub(crate) is_return_inferred: bool,
     /// `true` when the body directly calls `super(...).<this function>(...)`.
     pub(crate) calls_super_method: bool,
+    /// `true` when the function has no annotations and `check-unannotated-defs` is off.
+    pub(crate) is_unchecked_unannotated: bool,
     pub(crate) class_key: Option<Idx<KeyClass>>,
     /// The legacy type parameters, if the function has annotations that could use any.
     pub(crate) legacy_tparams: Option<Idx<KeyLegacyTypeParams>>,
@@ -3119,25 +3123,9 @@ pub(crate) enum Binding {
         TextRange,
         Option<Box<MultiTargetReceiver>>,
     ),
-    /// TypeVar or IntVar
-    TypeVar(
-        Box<(
-            Option<Idx<KeyAnnotation>>,
-            Identifier,
-            Box<ExprCall>,
-            QuantifiedKind,
-            TParamDecl,
-        )>,
-    ),
-    ParamSpec(
-        Box<(
-            Option<Idx<KeyAnnotation>>,
-            Identifier,
-            Box<ExprCall>,
-            TParamDecl,
-        )>,
-    ),
-    TypeVarTuple(
+    /// A legacy `TypeVar`, `IntVar`, `ParamSpec` or `TypeVarTuple` declaration. The declaration's
+    /// kind says which one.
+    LegacyTParam(
         Box<(
             Option<Idx<KeyAnnotation>>,
             Identifier,
@@ -3151,11 +3139,7 @@ pub(crate) enum Binding {
     ReturnImplicit(ReturnImplicit),
     /// The return type of a function.
     ReturnType(Box<ReturnType>),
-    /// A value in an iterable expression from a comprehension.
-    /// The `TextRange` is the position of the comprehension target, used for go-to-def.
-    /// The boolean indicates whether the target unpacks the iteration value.
-    IterableValueComprehension(Box<Expr>, IsAsync, TextRange, bool),
-    /// A value in an iterable expression from a for-loop,
+    /// A value in an iterable expression from a for-loop or comprehension,
     /// e.g. `for x in items`. Keeps the optional annotation from the loop target.
     /// The fourth argument indicates whether the target unpacks the iteration value.
     /// The last argument is whether the loop is in a class body, where the target defines a
@@ -3200,7 +3184,7 @@ pub(crate) enum Binding {
     TypeParameter(Box<TypeParameter>),
     /// A type variable whose identity is fixed while binding, such as a name
     /// declared by `@shape_vars` and referenced inside a `Shaped` shape string.
-    Quantified(Box<Quantified>),
+    Quantified(Quantified),
     /// The type of a function.
     Function {
         /// A reference to the KeyDecoratedFunction that points to the def.
@@ -3399,17 +3383,9 @@ impl DisplayWith<Bindings> for Binding {
                 }
                 write!(f, ")")
             }
-            Self::TypeVar(x) => {
-                let (a, name, call, kind, _) = x.as_ref();
-                write!(f, "{kind}({}, {name}, {})", ann(a), m.display(call))
-            }
-            Self::ParamSpec(x) => {
-                let (a, name, call, _) = x.as_ref();
-                write!(f, "ParamSpec({}, {name}, {})", ann(a), m.display(call))
-            }
-            Self::TypeVarTuple(x) => {
-                let (a, name, call, _) = x.as_ref();
-                write!(f, "TypeVarTuple({}, {name}, {})", ann(a), m.display(call))
+            Self::LegacyTParam(x) => {
+                let (a, name, call, decl) = x.as_ref();
+                write!(f, "{}({}, {name}, {})", decl.kind, ann(a), m.display(call))
             }
             Self::Sentinel(x) => {
                 let (a, range, declaration) = x.as_ref();
@@ -3437,9 +3413,6 @@ impl DisplayWith<Bindings> for Binding {
             }
             Self::ReturnImplicit(_) => write!(f, "ReturnImplicit(_)"),
             Self::ReturnType(_) => write!(f, "ReturnType(_)"),
-            Self::IterableValueComprehension(x, sync, _, _) => {
-                write!(f, "IterableValueComprehension({}, {sync:?})", m.display(x))
-            }
             Self::IterableValueLoop(a, x, sync, _, _) => {
                 write!(
                     f,
@@ -3805,13 +3778,10 @@ impl Binding {
             Binding::Expr(..)
             | Binding::StmtExpr(..)
             | Binding::MultiTargetAssign(..)
-            | Binding::TypeVar(..)
-            | Binding::ParamSpec(..)
-            | Binding::TypeVarTuple(..)
+            | Binding::LegacyTParam(..)
             | Binding::ReturnExplicit(..)
             | Binding::ReturnImplicit(..)
             | Binding::ReturnType(..)
-            | Binding::IterableValueComprehension(..)
             | Binding::IterableValueLoop(..)
             | Binding::ContextValue(..)
             | Binding::ContextExit(..)
@@ -3867,11 +3837,9 @@ impl Binding {
     /// a definition key of X.
     pub(crate) fn symbol_kind(&self) -> Option<SymbolKind> {
         match self {
-            Binding::TypeVar(_)
-            | Binding::ParamSpec(_)
-            | Binding::TypeVarTuple(_)
-            | Binding::TypeParameter(_)
-            | Binding::Quantified(_) => Some(SymbolKind::TypeParameter),
+            Binding::LegacyTParam(_) | Binding::TypeParameter(_) | Binding::Quantified(_) => {
+                Some(SymbolKind::TypeParameter)
+            }
             Binding::Global(_) => Some(SymbolKind::Variable),
             Binding::Function { in_class, .. } => {
                 if *in_class {
@@ -3903,9 +3871,7 @@ impl Binding {
             Binding::PatternCapture(_) | Binding::PatternMatchMappingRest(_) => {
                 Some(SymbolKind::Variable)
             }
-            Binding::IterableValueComprehension(..) | Binding::IterableValueLoop(..) => {
-                Some(SymbolKind::Variable)
-            }
+            Binding::IterableValueLoop(..) => Some(SymbolKind::Variable),
             Binding::ContextValue(_, _, _, _, _) | Binding::ExceptionHandler(_, _, _) => {
                 Some(SymbolKind::Variable)
             }
@@ -4550,12 +4516,25 @@ pub(crate) struct BindingClassMetadata {
     pub(crate) decorators: Box<[Idx<KeyDecorator>]>,
     /// Is this a new type? True only for synthesized classes created from a `NewType` call.
     pub(crate) is_new_type: bool,
+    /// `None` when the class body has no information for any third-party library.
+    pub(crate) third_party: Option<Box<ThirdPartyClassInfo>>,
+}
+
+/// Information from a class body that only third-party library support uses.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ThirdPartyClassInfo {
+    /// The `model_config` of a Pydantic model.
     pub(crate) pydantic_config_dict: PydanticConfigDict,
+    /// The `config` argument of each class decorator that has one, by decorator range. The solver
+    /// picks the one passed to `@pydantic.dataclasses.dataclass`.
+    pub(crate) pydantic_decorator_configs: Box<[(TextRange, PydanticConfigDict)]>,
+    /// The `__pydantic_config__` of a Pydantic dataclass.
+    pub(crate) dunder_pydantic_config: Option<PydanticConfigDict>,
     /// Field names targeted by `@field_validator(..., mode='before'|'plain')` decorators.
     /// These fields accept `Any` in `__init__` because the validator can transform arbitrary input.
     pub(crate) pydantic_before_validator_fields: Box<[Name]>,
     /// Django-specific field information.
-    pub(crate) django_field_info: Box<DjangoFieldInfo>,
+    pub(crate) django_field_info: DjangoFieldInfo,
 }
 
 impl DisplayWith<Bindings> for BindingClassMetadata {

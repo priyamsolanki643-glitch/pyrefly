@@ -26,8 +26,8 @@ use pyrefly_python::keywords::get_expression_keywords;
 use pyrefly_python::keywords::get_keywords;
 use pyrefly_python::keywords::is_valid_identifier;
 use pyrefly_python::module::Module;
+use pyrefly_python::module::TextRangeWithModule;
 use pyrefly_python::module_name::ModuleName;
-use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_types::callable::Param;
 use pyrefly_types::display::LspDisplayMode;
 use pyrefly_types::env::TypeEnv;
@@ -71,6 +71,7 @@ use crate::state::lsp::IdentifierContext;
 use crate::state::lsp::IdentifierWithContext;
 use crate::state::lsp::ImportFormat;
 use crate::state::lsp::MIN_CHARACTERS_TYPED_AUTOIMPORT;
+use crate::state::lsp::ParsedModules;
 use crate::state::state::Transaction;
 use crate::state::state::TransactionHandle;
 
@@ -123,7 +124,9 @@ fn completion_documentation(
 ) -> Option<lsp_types::Documentation> {
     let docstring = doc_ranges
         .docstring()
-        .map(|range| Docstring(range, module.dupe()).resolve().trim().to_owned());
+        .map(|range| Docstring(range, module.dupe()))
+        .filter(Docstring::has_content)
+        .map(|docstring| docstring.resolve().trim().to_owned());
     let parameter_docs = doc_ranges.parameter_docs(module).collect::<Vec<_>>();
     let parameters = (!parameter_docs.is_empty()).then(|| format_parameter_docs(&parameter_docs));
     let value = docstring
@@ -409,11 +412,29 @@ impl Transaction<'_> {
     /// Retrieves documentation for an export to display in completion items.
     fn get_documentation_from_export(
         &self,
+        handle: &Handle,
         export_info: Option<(Handle, Export)>,
+        parsed: &ParsedModules,
     ) -> Option<lsp_types::Documentation> {
         let (definition_handle, export) = export_info?;
-        let def_module = self.get_module_info(&definition_handle)?;
-        completion_documentation(&export.doc_ranges, &def_module)
+        let definition =
+            TextRangeWithModule::new(self.get_module_info(&definition_handle)?, export.location);
+        self.documentation_from_definition(handle, &definition, &export.doc_ranges, parsed)
+    }
+
+    /// The documentation `doc_ranges` of `definition`, or that of its source definition if
+    /// `definition` is in a stub that does not document it.
+    fn documentation_from_definition(
+        &self,
+        handle: &Handle,
+        definition: &TextRangeWithModule,
+        doc_ranges: &DocRanges,
+        parsed: &ParsedModules,
+    ) -> Option<lsp_types::Documentation> {
+        completion_documentation(doc_ranges, &definition.module).or_else(|| {
+            let (module, doc_ranges) = self.source_documentation(handle, definition, parsed)?;
+            completion_documentation(&doc_ranges, &module)
+        })
     }
 
     /// Documentation for the auto-import completion item that `data` identifies.
@@ -429,7 +450,7 @@ impl Transaction<'_> {
                 let export_info = self
                     .export_from_location(&module_handle, name, exports.get(name)?)
                     .map(|(handle, _, export)| (handle, export));
-                self.get_documentation_from_export(export_info)
+                self.get_documentation_from_export(handle, export_info, &ParsedModules::default())
             }
             None => {
                 let doc_ranges =
@@ -497,17 +518,10 @@ impl Transaction<'_> {
             ..
         }) = call_info
         {
-            let callables = self.filter_compatible_overloads(
-                handle,
-                callables
-                    .into_iter()
-                    .map(|signature| signature.callable)
-                    .collect(),
-                &provided_arg_ranges,
-            );
-            for callable in callables {
-                if let Some(params) = Self::normalize_singleton_function_type_into_params(callable)
-                {
+            let callables =
+                self.filter_compatible_overloads(handle, callables, &provided_arg_ranges);
+            for signature in callables {
+                if let Some(params) = signature.argument_params() {
                     for param in params {
                         match param {
                             Param::Pos(name, ty, _)
@@ -581,6 +595,7 @@ impl Transaction<'_> {
         &self,
         handle: &Handle,
         attr_info: &AttrInfo,
+        parsed: &ParsedModules,
     ) -> Option<lsp_types::Documentation> {
         let definition = attr_info.definition.clone();
         let attribute_definition = self.resolve_attribute_definition(
@@ -591,7 +606,7 @@ impl Transaction<'_> {
         );
 
         let (definition, doc_ranges) = attribute_definition?;
-        completion_documentation(&doc_ranges, &definition.module)
+        self.documentation_from_definition(handle, &definition, &doc_ranges, parsed)
     }
 
     /// Adds completions from the builtins module, optionally filtered by fuzzy match.
@@ -606,6 +621,13 @@ impl Transaction<'_> {
             .finding()
         {
             let builtin_exports = self.get_exports(&builtin_handle);
+            // The typeshed overlay for `builtins` exports each name that it does not define from
+            // the module beneath it.
+            let upstream = ModuleName::upstream(ModuleName::builtins());
+            let upstream_exports = self
+                .import_handle(&builtin_handle, upstream, None)
+                .finding()
+                .map(|upstream_handle| self.get_exports(&upstream_handle));
             let matcher = SkimMatcherV2::default().smart_case();
             for (name, location) in builtin_exports.iter() {
                 if let Some(identifier) = identifier
@@ -615,6 +637,18 @@ impl Transaction<'_> {
                 {
                     continue;
                 }
+                let location = match location {
+                    ExportLocation::OtherModule(module, None) if *module == upstream => {
+                        let Some(location) = upstream_exports
+                            .as_ref()
+                            .and_then(|exports| exports.get(name))
+                        else {
+                            continue;
+                        };
+                        location
+                    }
+                    location => location,
+                };
                 let kind = match location {
                     ExportLocation::OtherModule(..) => continue,
                     ExportLocation::ThisModule(export) => export
@@ -650,6 +684,7 @@ impl Transaction<'_> {
     fn add_local_variable_completions(
         &self,
         handle: &Handle,
+        parsed: &ParsedModules,
         identifier: Option<&Identifier>,
         position: TextSize,
         expected_type: Option<&Type>,
@@ -713,7 +748,7 @@ impl Transaction<'_> {
                     }
                 });
                 let detail = ty.as_ref().map(|t| t.display_with(&type_env).to_string());
-                let documentation = self.get_documentation_from_export(export_info);
+                let documentation = self.get_documentation_from_export(handle, export_info, parsed);
                 let is_incompatible =
                     Self::is_incompatible_with_expected_type(&solver, expected_type, ty.as_ref());
 
@@ -1048,6 +1083,8 @@ impl Transaction<'_> {
     /// Add export completions for a resolved import module.
     fn add_imported_name_completions(
         &self,
+        handle: &Handle,
+        parsed: &ParsedModules,
         imp_handle: &Handle,
         result: &mut Vec<RankedCompletion>,
     ) {
@@ -1071,7 +1108,7 @@ impl Transaction<'_> {
             result.push(RankedCompletion::new(CompletionItem {
                 label: name.to_string(),
                 kind: Some(kind),
-                documentation: self.get_documentation_from_export(export_info),
+                documentation: self.get_documentation_from_export(handle, export_info, parsed),
                 tags: if is_deprecated {
                     Some(vec![CompletionItemTag::Deprecated])
                 } else {
@@ -1088,6 +1125,7 @@ impl Transaction<'_> {
         &self,
         mod_module: &ModModule,
         handle: &Handle,
+        parsed: &ParsedModules,
         covering_nodes: &[AnyNodeRef],
         position: TextSize,
         result: &mut Vec<RankedCompletion>,
@@ -1114,13 +1152,14 @@ impl Transaction<'_> {
         else {
             return false;
         };
-        self.add_imported_name_completions(&imp_handle, result);
+        self.add_imported_name_completions(handle, parsed, &imp_handle, result);
         true
     }
 
     fn add_attribute_completions_for_type(
         &self,
         handle: &Handle,
+        parsed: &ParsedModules,
         base_type: Type,
         expected_type: Option<&Type>,
         method: Option<&StmtFunctionDef>,
@@ -1151,7 +1190,7 @@ impl Transaction<'_> {
                         .ty
                         .clone()
                         .map(|t| t.as_lsp_string(&solver, LspDisplayMode::Hover));
-                    let documentation = self.get_docstring_for_attribute(handle, attr);
+                    let documentation = self.get_docstring_for_attribute(handle, attr, parsed);
                     let is_incompatible = Self::is_incompatible_with_expected_type(
                         &solver,
                         expected_type,
@@ -1224,6 +1263,7 @@ impl Transaction<'_> {
     fn add_match_class_keyword_completions(
         &self,
         handle: &Handle,
+        parsed: &ParsedModules,
         covering_nodes: &[AnyNodeRef],
         position: TextSize,
         completions: &mut Vec<RankedCompletion>,
@@ -1365,7 +1405,7 @@ impl Transaction<'_> {
                             },
                         })),
                         label,
-                        documentation: self.get_docstring_for_attribute(handle, &attr),
+                        documentation: self.get_docstring_for_attribute(handle, &attr, parsed),
                         detail: attr.ty.map(|ty| ty.display_with(&solver).to_string()),
                         kind: Some(CompletionItemKind::Variable),
                         tags: if attr.is_deprecated {
@@ -1403,6 +1443,7 @@ impl Transaction<'_> {
             auto_import,
         } = options;
         let mut result: Vec<RankedCompletion> = Vec::new();
+        let parsed = ParsedModules::default();
         let mut is_incomplete = false;
         let mut allow_function_call_parens = false;
         let ast = self.get_ast(handle);
@@ -1418,7 +1459,7 @@ impl Transaction<'_> {
             self.add_dict_key_completions(handle, module.as_ref(), position, &mut result)
         });
         if let Some(nodes) = covering_nodes.as_deref() {
-            self.add_match_class_keyword_completions(handle, nodes, position, &mut result);
+            self.add_match_class_keyword_completions(handle, &parsed, nodes, position, &mut result);
         }
         let mut at_statement_keyword = false;
         let identifier_with_context = covering_nodes
@@ -1496,7 +1537,7 @@ impl Transaction<'_> {
                             ..Default::default()
                         }))
                     }
-                    self.add_imported_name_completions(&imp_handle, &mut result);
+                    self.add_imported_name_completions(handle, &parsed, &imp_handle, &mut result);
                 }
             }
             Some(IdentifierWithContext {
@@ -1599,6 +1640,7 @@ impl Transaction<'_> {
                     }
                     self.add_attribute_completions_for_type(
                         handle,
+                        &parsed,
                         base_type,
                         expected_type.as_ref(),
                         None,
@@ -1645,22 +1687,23 @@ impl Transaction<'_> {
                     }
                     if let Some(class_def) = enclosing_class
                         && (enclosing_function.is_none() || is_method_def)
+                        && let Some(answers) = self.get_answers(handle)
+                        && let Some(class_idx) = answers.bindings().class_of_statement(class_def)
+                        && let Some(class) = answers.get_idx(class_idx).and_then(|x| x.0.dupe())
                     {
-                        let key = Key::Definition(ShortIdentifier::new(&class_def.name));
-                        if let Some(class_type) = self.get_type(handle, &key) {
-                            self.add_attribute_completions_for_type(
-                                handle,
-                                class_type,
-                                None,
-                                if is_method_def {
-                                    enclosing_function
-                                } else {
-                                    None
-                                },
-                                import_format,
-                                &mut result,
-                            );
-                        }
+                        self.add_attribute_completions_for_type(
+                            handle,
+                            &parsed,
+                            Type::ClassDef(class),
+                            None,
+                            if is_method_def {
+                                enclosing_function
+                            } else {
+                                None
+                            },
+                            import_format,
+                            &mut result,
+                        );
                     }
                 }
                 if is_method_def {
@@ -1684,6 +1727,7 @@ impl Transaction<'_> {
                     let local_completion_start = result.len();
                     let has_local_completions = self.add_local_variable_completions(
                         handle,
+                        &parsed,
                         Some(&identifier),
                         position,
                         expected_type.as_ref(),
@@ -1743,6 +1787,7 @@ impl Transaction<'_> {
                     if self.try_add_empty_import_completions(
                         mod_module.as_ref(),
                         handle,
+                        &parsed,
                         &nodes,
                         position,
                         &mut result,
@@ -1754,6 +1799,7 @@ impl Transaction<'_> {
                             Self::add_keyword_completions(handle, false, &mut result);
                             self.add_local_variable_completions(
                                 handle,
+                                &parsed,
                                 None,
                                 position,
                                 expected_type.as_ref(),

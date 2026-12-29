@@ -1193,6 +1193,132 @@ def outer():
 "#,
 );
 
+// The binder binds the `else` clause of a `try` before its handlers, but looks up the class and
+// function bodies around a position by their place in the source.
+testcase!(
+    test_bodies_in_try_clauses,
+    r#"
+try:
+    x = int("1")
+except ImportError:
+    def baz() -> None: pass
+else:
+    def qux() -> None: pass
+"#,
+);
+
+testcase!(
+    test_self_and_type_parameters_in_try_clauses,
+    r#"
+from typing import Self, TypeVar, assert_type
+T = TypeVar("T")
+def outer() -> None:
+    try:
+        class A:
+            def f(self) -> Self:
+                return self
+        def fa(v: T) -> T:
+            def inner() -> T:
+                return v
+            return inner()
+    except ImportError:
+        class B:
+            def f(self) -> Self:
+                return self
+            class BB:
+                def f(self) -> Self:
+                    return self
+        def fb(v: T) -> T:
+            def inner() -> T:
+                return v
+            return inner()
+    else:
+        class C:
+            def f(self) -> Self:
+                return self
+            class CC:
+                def f(self) -> Self:
+                    return self
+        def fc(v: T) -> T:
+            def inner() -> T:
+                return v
+            return inner()
+        assert_type(C().f(), C)
+        assert_type(C.CC().f(), C.CC)
+        assert_type(fc(1), int)
+    finally:
+        class D:
+            def f(self) -> Self:
+                return self
+        def fd(v: T) -> T:
+            def inner() -> T:
+                return v
+            return inner()
+"#,
+);
+
+// The `else` clause continues the body, so its branch comes first in the join after the
+// statement, before the `except` clauses' branches.
+testcase!(
+    test_try_else_branch_order_in_join,
+    r#"
+from typing import reveal_type
+def risky() -> None: ...
+def f() -> None:
+    try:
+        risky()
+    except ValueError:
+        x = 1
+    else:
+        x = "a"
+    reveal_type(x)  # E: revealed type: Literal['a', 1]
+"#,
+);
+
+// The `except` clauses of a `try` do not catch what its `else` clause raises, but an enclosing
+// `try` does, and its own `finally` body sees it.
+testcase!(
+    test_raise_in_try_else,
+    r#"
+from typing import assert_type, Literal
+def risky() -> None: ...
+def f() -> None:
+    x = 0
+    try:
+        try:
+            risky()
+        except ValueError:
+            x = 1
+        else:
+            x = 2
+            risky()
+            x = 3
+        finally:
+            assert_type(x, Literal[0, 1, 2, 3])
+    except ValueError:
+        assert_type(x, Literal[0, 1, 2, 3])
+"#,
+);
+
+// A read in an `except` clause comes before a read in the `else` clause in the source, and is
+// the first use of the list.
+testcase!(
+    test_first_use_in_try_handler_before_else,
+    r#"
+from typing import assert_type
+def risky() -> None: ...
+def f() -> None:
+    x = []
+    try:
+        risky()
+    except ValueError:
+        x.append(1)
+    else:
+        x.append("a")  # E: Argument `Literal['a']` is not assignable to parameter `object` with type `int`
+    assert_type(x, list[int])
+"#,
+);
+
 testcase!(
     test_nonlocal_finds_global,
     r#"
@@ -1652,7 +1778,7 @@ def h(c: bool) -> None:
         sys.exit(1)
     else:
         sys.exit(2)
-    print(x)  # E: This code is unreachable  # E: `x` is uninitialized
+    print(x)  # E: This code is unreachable
 "#,
 );
 
@@ -2810,6 +2936,204 @@ def f():
         nonlocal y
         (y := 1)
         y: int
+"#,
+);
+
+// A class body runs at the class statement, so its `global` and `nonlocal` writes are writes
+// in the enclosing flow at that point.
+testcase!(
+    test_nonlocal_write_in_class_body,
+    r#"
+from typing import Literal, assert_type
+def f():
+    x = 1
+    class C:
+        nonlocal x
+        x = 2
+    assert_type(x, Literal[2])
+"#,
+);
+
+testcase!(
+    test_global_write_in_class_body,
+    r#"
+from typing import Literal, assert_type
+x = 1
+class C:
+    global x
+    x = 2
+assert_type(x, Literal[2])
+"#,
+);
+
+testcase!(
+    test_conditional_nonlocal_write_in_class_body,
+    r#"
+from typing import Literal, assert_type
+def f(b: bool):
+    x = 1
+    class C:
+        nonlocal x
+        if b:
+            x = 2
+    assert_type(x, Literal[1, 2])
+"#,
+);
+
+testcase!(
+    test_nonlocal_write_in_nested_class_body,
+    r#"
+from typing import Literal, assert_type
+def f():
+    x = 1
+    class C:
+        class D:
+            nonlocal x
+            x = 2
+    assert_type(x, Literal[2])
+"#,
+);
+
+testcase!(
+    test_nonlocal_write_in_conditional_nested_class_body,
+    r#"
+from typing import Literal, assert_type
+def f(b: bool):
+    x = 1
+    class C:
+        if b:
+            class D:
+                nonlocal x
+                x = 2
+        assert_type(x, Literal[1, 2])
+    assert_type(x, Literal[1, 2])
+"#,
+);
+
+testcase!(
+    test_global_write_in_class_body_in_function_declaring_global,
+    r#"
+from typing import Literal, assert_type
+x = 1
+def f():
+    global x
+    class C:
+        global x
+        x = 2
+    assert_type(x, Literal[2])
+"#,
+);
+
+testcase!(
+    test_nonlocal_write_in_class_body_in_function_declaring_nonlocal,
+    r#"
+from typing import Literal, assert_type
+def f():
+    x = 1
+    def g():
+        nonlocal x
+        class C:
+            nonlocal x
+            x = 2
+        assert_type(x, Literal[2])
+"#,
+);
+
+// The enclosing class body reads `f`'s `x`, which the write through `global` does not change.
+testcase!(
+    test_global_write_in_nested_class_body_past_function_binding_name,
+    r#"
+from typing import Literal, assert_type
+def f():
+    x = 1
+    class C:
+        class D:
+            global x
+            x = 2
+        assert_type(x, Literal[1])
+    assert_type(x, Literal[1])
+"#,
+);
+
+testcase!(
+    test_conditional_nonlocal_write_in_nested_class_body,
+    r#"
+from typing import Literal, assert_type
+def f(b: bool):
+    x = 1
+    class C:
+        class D:
+            nonlocal x
+            if b:
+                x = 2
+        assert_type(x, Literal[1, 2])
+    assert_type(x, Literal[1, 2])
+"#,
+);
+
+// `g` reads `f`'s `x`, which the class body writes through `nonlocal`.
+testcase!(
+    bug = "The read after the class misses the `nonlocal` write past a function not binding it",
+    test_nonlocal_write_past_function_not_binding_name,
+    r#"
+from typing import Literal, assert_type
+def f():
+    x = 1
+    def g():
+        class C:
+            nonlocal x
+            x = 2
+        assert_type(x, Literal[1])
+"#,
+);
+
+// A class body in a function runs when the function runs, so, like a write through `global` in
+// the function's own body, the write is not in the module's flow, and the function reads the
+// name from it.
+testcase!(
+    bug = "The read after the class misses the `global` write in its body",
+    test_global_write_in_class_body_in_function,
+    r#"
+from typing import assert_type
+x = 1
+def f():
+    class C:
+        global x
+        x = 2
+    assert_type(x, int)
+"#,
+);
+
+// `nonlocal` skips class scopes, so the write is to `f`'s `x`, past the `x` that `C` binds.
+testcase!(
+    bug = "The read after the class misses the `nonlocal` write past a class binding the name",
+    test_nonlocal_write_past_class_that_binds_name,
+    r#"
+from typing import Literal, assert_type
+def f():
+    x = 1
+    class C:
+        x = "a"
+        class D:
+            nonlocal x
+            x = 2
+    assert_type(x, Literal[1])
+"#,
+);
+
+// A function's body runs when it is called, so a write through `nonlocal` in a method does not
+// change the enclosing flow at the class statement.
+testcase!(
+    test_nonlocal_write_in_method_is_not_in_enclosing_flow,
+    r#"
+from typing import Literal, assert_type
+def f():
+    x = 1
+    class C:
+        def g(self):
+            nonlocal x
+            x = 2
+    assert_type(x, Literal[1])
 "#,
 );
 
@@ -4165,5 +4489,53 @@ class Bar:
                     x = 1
             finally:
                 del x  # E: `x` may be uninitialized
+"#,
+);
+
+// A walrus that writes to a name declared `global` or `nonlocal` gives the captured name its value,
+// however many functions do so.
+testcase!(
+    test_walrus_to_mutable_capture,
+    r#"
+from typing import Any, Literal, assert_type
+
+def f() -> None:
+    global x
+    print(x := 1)
+
+def g() -> None:
+    global x
+    print(x := "s")
+    assert_type(x, Literal["s"])
+
+def h() -> None:
+    assert_type(x, int | str)
+
+def outer(y: Any) -> None:
+    y = 0
+    def inner() -> None:
+        nonlocal y
+        print(y := 1)
+        assert_type(y, Literal[1])
+    inner()
+"#,
+);
+
+// CPython checks the order of a declaration and the assignments before it at compile time, in a
+// suite that never runs too.
+testcase!(
+    test_assignment_before_declaration_in_skipped_suite,
+    r#"
+def f() -> None:
+    if False:
+        x = 1  # E: This code is unreachable
+        global x  # E: `x` was assigned in the current scope before the global declaration
+
+def g() -> None:
+    y = 1
+    def h() -> None:
+        if False:
+            y = 2  # E: This code is unreachable
+            nonlocal y  # E: `y` was assigned in the current scope before the nonlocal declaration
 "#,
 );

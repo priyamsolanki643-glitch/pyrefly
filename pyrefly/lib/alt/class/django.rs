@@ -10,11 +10,14 @@ use std::iter;
 use pyrefly_python::dunder;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_name::is_python_identifier;
+use pyrefly_types::annotation::Annotation;
+use pyrefly_types::annotation::Qualifier;
 use pyrefly_types::callable::Callable;
 use pyrefly_types::callable::Param;
 use pyrefly_types::callable::ParamList;
 use pyrefly_types::callable::Required;
 use pyrefly_types::class::Class;
+use pyrefly_types::class::ClassFields;
 use pyrefly_types::class::ClassType;
 use pyrefly_types::class::DjangoSpecialization;
 use pyrefly_types::function::DescriptorSetterMetadata;
@@ -37,6 +40,7 @@ use ruff_python_ast::Expr;
 use ruff_python_ast::ExprCall;
 use ruff_python_ast::ExprStringLiteral;
 use ruff_python_ast::name::Name;
+use ruff_text_size::Ranged;
 use ruff_text_size::TextRange;
 use starlark_map::Hashed;
 use starlark_map::small_map::SmallMap;
@@ -44,6 +48,7 @@ use vec1::vec1;
 
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
+use crate::alt::callable::AnyTypeSite;
 use crate::alt::callable::CallArg;
 use crate::alt::callable::CallKeyword;
 use crate::alt::class::class_field::ClassAttribute;
@@ -63,6 +68,7 @@ use crate::binding::binding::BindingDjangoRelations;
 use crate::binding::binding::ClassFieldDefinition;
 use crate::binding::binding::ExprOrBinding;
 use crate::binding::binding::KeyClassField;
+use crate::binding::django::DjangoDefaultManagerName;
 use crate::binding::django::DjangoFieldInfo;
 use crate::error::collector::ErrorCollector;
 
@@ -105,6 +111,7 @@ pub(crate) fn django_model_metadata(
         }),
         foreign_key_like_fields: django_field_info.foreign_key_like_fields.clone(),
         fields_with_choices: django_field_info.fields_with_choices.clone(),
+        manager_meta: django_field_info.manager_meta.clone(),
     })
 }
 
@@ -127,6 +134,11 @@ pub(crate) fn django_rest_framework_serializer_kind(
     } else {
         None
     }
+}
+
+/// Whether `cls` is `Manager` or `BaseManager`, rather than a custom manager.
+fn is_standard_django_manager(cls: &ClassType) -> bool {
+    cls.is(KnownClass::DjangoManager) || cls.is(KnownClass::DjangoBaseManager)
 }
 
 /// Strip the label element from a Django enum tuple value.
@@ -376,16 +388,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let Type::BoundMethod(method) = callee else {
             return None;
         };
-        let (Type::ClassType(receiver) | Type::SelfType(receiver)) = &method.obj else {
-            return None;
-        };
+        let receiver = method.obj.general_class_type(self)?;
         // Positional arguments require Django's generated expression aliases.
         if !args.is_empty() || keywords.is_empty() {
             return None;
         }
         let base = self
-            .django_queryset_base(receiver)
-            .or_else(|| self.django_known_base(receiver, KnownClass::DjangoBaseManager))?;
+            .django_queryset_base(&receiver)
+            .or_else(|| self.django_known_base(&receiver, KnownClass::DjangoBaseManager))?;
         let row = if base.is(KnownClass::DjangoQuerySet) {
             let [model, row] = base.targs().as_slice() else {
                 return None;
@@ -1277,13 +1287,54 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .any(|ancestor| ancestor.is(KnownClass::DjangoField))
     }
 
-    /// Bind a constructor or `as_manager()` assignment to its receiving model.
-    pub(crate) fn get_django_manager_assignment_type(
+    /// The type of a Django REST framework serializer field that `value` declares, if any.
+    pub(crate) fn django_rest_framework_declared_field_type(
+        &self,
+        serializer: &Class,
+        name: &Name,
+        value: &Expr,
+        errors: &ErrorCollector,
+    ) -> Option<Type> {
+        if !self
+            .get_metadata_for_class(serializer)
+            .is_django_rest_framework_serializer()
+        {
+            return None;
+        }
+        let Type::ClassType(field) =
+            self.attribute_expr_infer(value, None, name, &self.error_swallower())
+        else {
+            return None;
+        };
+        iter::once(&field)
+            .chain(
+                self.get_mro_for_class(field.class_object())
+                    .ancestors_no_object(),
+            )
+            .any(|field| field.class_object().is(KnownClass::RestFrameworkField))
+            .then(|| self.attribute_expr_infer(value, None, name, errors))
+    }
+
+    /// Bind a constructor or `as_manager()` assignment on a Django model to the model, returning
+    /// the manager type and the annotation that the field keeps from `inherited_annotation`.
+    pub(crate) fn django_manager_assignment(
         &self,
         model: &Class,
         initial_value_expr: &Expr,
+        inherited_annotation: Option<&Annotation>,
         errors: &ErrorCollector,
-    ) -> Option<Type> {
+    ) -> Option<(Type, Option<Annotation>)> {
+        // Standard manager interfaces allow model rebinding. Explicit custom interfaces
+        // retain their declared type and use ordinary assignment checking.
+        if !self.get_metadata_for_class(model).is_django_model()
+            || inherited_annotation
+                .and_then(|ann| ann.ty.as_ref())
+                .is_some_and(
+                    |ty| !matches!(ty, Type::ClassType(cls) if is_standard_django_manager(cls)),
+                )
+        {
+            return None;
+        }
         let call = initial_value_expr.as_call_expr()?;
         let callee = self.expr_infer(&call.func, &self.error_swallower());
         let constructor = if let Some(DjangoCall::AsManager) = callee
@@ -1320,9 +1371,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.get_mro_for_class(constructor.class_object())
                     .ancestors(self.stdlib),
             )
-            .find(|base| {
-                base.is(KnownClass::DjangoManager) || base.is(KnownClass::DjangoBaseManager)
-            })?
+            .find(|base| is_standard_django_manager(base))?
             .clone();
         let [original_model] = base.targs().as_slice() else {
             return None;
@@ -1349,9 +1398,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let model = self.heap.mk_self_type(self.as_class_type_unchecked(model));
         // The model parameter can occur at any position in a custom manager's parameters.
         // Preserve other arguments inferred from the constructor.
-        let model_parameter = manager.tparams().iter().position(
-            |parameter| matches!(original_model, Type::Quantified(q) if q.as_ref() == parameter),
-        );
+        let model_parameter = manager
+            .tparams()
+            .iter()
+            .position(|parameter| matches!(original_model, Type::Quantified(q) if q == parameter));
         if let Some(index) = model_parameter {
             manager.targs_mut().as_mut()[index] = model.clone();
         }
@@ -1369,7 +1419,27 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             // and no subclass can express a queryset in them.
             manager.with_django_base(base)
         };
-        Some(self.heap.mk_class_type(manager))
+        let mut manager = self.heap.mk_class_type(manager);
+        self.expand_mut(&mut manager);
+        self.error_any_type(
+            AnyTypeSite::UnannotatedAttribute,
+            &manager,
+            initial_value_expr.range(),
+            errors,
+        );
+        let annotation = inherited_annotation.and_then(|ann| {
+            let qualifiers: Vec<_> = ann
+                .qualifiers
+                .iter()
+                .filter(|q| matches!(q, Qualifier::ClassVar | Qualifier::Final))
+                .cloned()
+                .collect();
+            (!qualifiers.is_empty()).then_some(Annotation {
+                qualifiers,
+                ty: None,
+            })
+        });
+        Some((manager, annotation))
     }
 
     /// Record the queryset on the manager class that `from_queryset` returns, so that its
@@ -1419,7 +1489,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         queryset_type.subst_mut_fn(&mut |q| {
             if [&original_model, &original_row]
                 .iter()
-                .any(|arg| matches!(arg, Type::Quantified(arg) if arg.as_ref() == q))
+                .any(|arg| matches!(arg, Type::Quantified(arg) if arg == q))
             {
                 Some(model.clone())
             } else {
@@ -1454,7 +1524,34 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// Check manager replacements by nominal type, independently of their attribute names.
     pub(crate) fn is_django_manager_type(&self, ty: &Type) -> bool {
         matches!(ty, Type::ClassType(cls)
-            if self.django_known_base(cls, KnownClass::DjangoBaseManager).is_some())
+            if !matches!(
+                cls.django_specialization(),
+                Some(DjangoSpecialization::Field { .. } | DjangoSpecialization::Expression { .. })
+            ) && self.django_known_base(cls, KnownClass::DjangoBaseManager).is_some())
+    }
+
+    /// Whether a Django model's field may replace an inherited manager without the ordinary
+    /// override checks.
+    pub(crate) fn is_allowed_django_manager_override(
+        &self,
+        metadata: &ClassMetadata,
+        cls_fields: &ClassFields,
+        field_name: &Name,
+        class_field: &ClassField,
+        want_class_field: &ClassField,
+    ) -> bool {
+        if !(metadata.is_django_model()
+            && self.is_django_manager_type(&class_field.ty())
+            && self.is_django_manager_type(&want_class_field.ty()))
+        {
+            return false;
+        }
+        let parent_is_inferred = want_class_field.has_inferred_attribute_type();
+        let parent_is_standard = matches!(want_class_field.ty(), Type::ClassType(cls) if
+            is_standard_django_manager(&cls));
+        // Inferred interfaces allow replacements; declared standard interfaces only
+        // permit implicit rebinding. Other declared interfaces keep ordinary checks.
+        parent_is_inferred || (parent_is_standard && !cls_fields.is_field_annotated(field_name))
     }
 
     /// Return `cls` or its ancestor that is the known Django class, with `cls`'s type arguments
@@ -1471,12 +1568,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
     /// The queryset whose methods instances of `cls` forward, if any. A model's manager carries it
     /// itself or on its effective base, and other instances find it on their `Manager` base.
-    pub(crate) fn django_forwarded_queryset(&self, cls: &ClassType) -> Option<ClassType> {
+    fn django_forwarded_queryset(&self, cls: &ClassType) -> Option<ClassType> {
         match cls.django_specialization() {
             Some(DjangoSpecialization::Queryset(queryset)) => Some(queryset.clone()),
             Some(DjangoSpecialization::EffectiveBase(base)) => base.django_queryset().cloned(),
             Some(
-                DjangoSpecialization::TargetPkType(_)
+                DjangoSpecialization::DefaultRelatedManager { .. }
                 | DjangoSpecialization::Field { .. }
                 | DjangoSpecialization::Expression { .. },
             ) => None,
@@ -1485,6 +1582,168 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .django_queryset()
                 .cloned(),
         }
+    }
+
+    /// A model uses its own `Meta`, or the first `Meta` that an abstract ancestor left visible.
+    fn django_effective_default_manager_name(&self, model: &Class) -> DjangoDefaultManagerName {
+        let local_meta = |class: &Class| {
+            self.get_metadata_for_class(class)
+                .django_model_metadata()?
+                .manager_meta
+                .as_ref()
+        };
+        if let Some(meta) = local_meta(model) {
+            return meta.default_manager_name.clone();
+        }
+        let meta_name = Name::new_static("Meta");
+        for ancestor in self.get_mro_for_class(model).ancestors_no_object() {
+            let ancestor = ancestor.class_object();
+            if let Some(meta) = local_meta(ancestor) {
+                match meta.is_abstract {
+                    Some(true) => return meta.default_manager_name.clone(),
+                    Some(false) => continue,
+                    None => return DjangoDefaultManagerName::Unknown,
+                }
+            } else if !self.get_metadata_for_class(ancestor).is_django_model()
+                && !ancestor.is(KnownClass::DjangoModel)
+                && self
+                    .get_class_fields(ancestor)
+                    .is_some_and(|fields| fields.is_field_initialized_on_class(&meta_name))
+            {
+                // A non-model mixin can shadow an abstract model's `Meta`.
+                return DjangoDefaultManagerName::Unknown;
+            }
+        }
+        DjangoDefaultManagerName::Unset
+    }
+
+    /// Return the statically known default manager of a model used by a related manager.
+    fn django_related_default_manager(&self, cls: &ClassType) -> Option<ClassType> {
+        let Type::ClassType(model) = cls.targs().as_slice().first()? else {
+            return None;
+        };
+        if model.is(KnownClass::DjangoModel)
+            || !self
+                .get_metadata_for_class(model.class_object())
+                .is_django_model()
+        {
+            return None;
+        }
+        let resolve = |name: &Name| {
+            let field = self.get_class_member(model.class_object(), name)?;
+            let mut ty = field.ty();
+            model
+                .targs()
+                .substitute_into_member(&mut ty, &self.heap.mk_class_type(model.clone()));
+            if self.is_django_manager_type(&ty)
+                && let Type::ClassType(manager) = ty
+            {
+                Some(manager)
+            } else {
+                None
+            }
+        };
+        match self.django_effective_default_manager_name(model.class_object()) {
+            DjangoDefaultManagerName::Literal(name) => return resolve(&name),
+            DjangoDefaultManagerName::Unknown => return None,
+            DjangoDefaultManagerName::Unset => {}
+        }
+        let first_manager = |class: &Class| {
+            let fields = self.get_class_fields(class)?;
+            fields
+                .class_body_fields()
+                .find(|name| {
+                    !fields.is_field_def(name)
+                        && name.as_str() != "Meta"
+                        && self
+                            .get_non_synthesized_field_from_current_class_only(class, name)
+                            .is_some_and(|field| self.is_django_manager_type(&field.ty()))
+                })
+                .cloned()
+        };
+        if let Some(name) = first_manager(model.class_object()) {
+            return resolve(&name);
+        }
+        let mro = self.get_mro_for_class(model.class_object());
+        let mut parents = mro
+            .ancestors_no_object()
+            .iter()
+            .map(ClassType::class_object)
+            .take_while(|class| !class.is(KnownClass::DjangoModel))
+            .filter(|class| self.get_metadata_for_class(class).is_django_model())
+            .peekable();
+        // Without a local manager, Django consults the options of the first model parent.
+        if let Some(parent) = parents.peek() {
+            match self.django_effective_default_manager_name(parent) {
+                DjangoDefaultManagerName::Literal(name) => return resolve(&name),
+                DjangoDefaultManagerName::Unknown => return None,
+                DjangoDefaultManagerName::Unset => {}
+            }
+        }
+        parents.find_map(first_manager).as_ref().and_then(resolve)
+    }
+
+    /// Classes beyond `cls`'s own MRO whose methods instances of `cls` forward, for completions.
+    pub(crate) fn django_forwarded_classes(&self, cls: &ClassType) -> Vec<Class> {
+        let mut classes = Vec::new();
+        if matches!(
+            cls.django_specialization(),
+            Some(DjangoSpecialization::DefaultRelatedManager { .. })
+        ) {
+            if let Some(default_manager) = self.django_related_default_manager(cls) {
+                if !default_manager.is(KnownClass::DjangoManager)
+                    && !default_manager.is(KnownClass::DjangoBaseManager)
+                {
+                    classes.push(*default_manager.class_object());
+                }
+                if let Some(queryset) = self.django_forwarded_queryset(&default_manager) {
+                    classes.push(*queryset.class_object());
+                }
+            }
+        } else if let Some(queryset) = self.django_forwarded_queryset(cls) {
+            classes.push(*queryset.class_object());
+        }
+        classes
+    }
+
+    /// Forward members of the target model's default manager and its queryset onto a
+    /// `DefaultRelatedManager`-specialized related manager, keeping members defined on the
+    /// related manager itself.
+    fn get_django_related_manager_attribute(
+        &self,
+        cls: &ClassType,
+        name: &Name,
+    ) -> Option<ClassAttribute> {
+        if self
+            .get_class_member_with_defining_class(cls.class_object(), name)
+            .is_some_and(|member| member.defining_class == *cls.class_object())
+        {
+            return None;
+        }
+        let default_manager = self.django_related_default_manager(cls)?;
+        // At runtime, `RelatedManager` and `ManyRelatedManager` subclass the target model's
+        // default manager, so custom methods on the manager itself take precedence over
+        // forwarded queryset methods.
+        if !default_manager.is(KnownClass::DjangoManager)
+            && !default_manager.is(KnownClass::DjangoBaseManager)
+            && let Some(member) =
+                self.get_class_member_with_defining_class(default_manager.class_object(), name)
+            && let Some(manager_base) = self
+                .django_known_base(&default_manager, KnownClass::DjangoManager)
+                .or_else(|| self.django_known_base(&default_manager, KnownClass::DjangoBaseManager))
+            && !self.has_superclass(manager_base.class_object(), &member.defining_class)
+        {
+            return Some(self.as_instance_attribute(
+                name,
+                member.value.as_ref(),
+                &Instance::of_protocol(&default_manager, self.heap.mk_class_type(cls.clone())),
+            ));
+        }
+        let queryset = self.django_forwarded_queryset(&default_manager)?;
+        let base = self
+            .django_known_base(cls, KnownClass::DjangoManager)?
+            .with_django_queryset(queryset);
+        self.get_django_instance_attribute(&base, name)
     }
 
     /// Find a queryset method on an instance of a class that inherits from a manager class that
@@ -1683,7 +1942,11 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     &Instance::of_protocol(base, self.heap.mk_class_type(cls.clone())),
                 ))
             }
-            DjangoSpecialization::TargetPkType(pk_type) => {
+            DjangoSpecialization::DefaultRelatedManager { target_pk_type } => {
+                if let Some(attribute) = self.get_django_related_manager_attribute(cls, name) {
+                    return Some(attribute);
+                }
+                let pk_type = target_pk_type?;
                 let [target, _] = cls.targs().as_slice() else {
                     return None;
                 };
@@ -1720,8 +1983,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Get the ManyRelatedManager class from the django stubs, specialized to the target model.
-    /// The manager records the target's primary key type so that methods accepting related
-    /// objects by primary key use that type.
+    /// The manager records that it uses the target model's default manager, and carries the
+    /// target's primary key type so that methods accepting related objects by primary key use
+    /// that type.
     fn get_manager_type(
         &self,
         target_model_type: Type,
@@ -1740,12 +2004,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             MANYRELATEDMANAGER,
             vec![target_model_type, through_model_type],
         )?;
-        match (manager, pk_type) {
-            (Type::ClassType(manager), Some(pk_type)) => Some(
+        match manager {
+            Type::ClassType(manager) => Some(
                 self.heap
-                    .mk_class_type(manager.with_django_target_pk_type(pk_type)),
+                    .mk_class_type(manager.with_django_default_related_manager(pk_type)),
             ),
-            (manager, _) => Some(manager),
+            manager => Some(manager),
         }
     }
 
@@ -1771,7 +2035,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let target_model_instance = match target_model_type {
             Type::ClassType(target_model) => self.heap.mk_class_type(target_model.clone()),
-            Type::ClassDef(target_model) => self.class_def_to_instance_type(target_model.clone()),
+            Type::ClassDef(_) => self.class_def_to_instance_type(target_model_type),
             _ => return None,
         };
         let source_model_type = self.instantiate(source_model);
@@ -1825,8 +2089,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         )
     }
 
+    /// Get the RelatedManager class from the django stubs, specialized to the target model and
+    /// marked as using the target model's default manager.
     fn get_related_manager_type(&self, target_model_type: Type) -> Option<Type> {
-        self.specialize_manager_type(RELATED_MANAGER, vec![target_model_type])
+        match self.specialize_manager_type(RELATED_MANAGER, vec![target_model_type])? {
+            Type::ClassType(manager) => Some(
+                self.heap
+                    .mk_class_type(manager.with_django_default_related_manager(None)),
+            ),
+            manager => Some(manager),
+        }
     }
 
     fn specialize_manager_type(&self, name: Name, type_args: Vec<Type>) -> Option<Type> {
@@ -2088,10 +2360,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn get_display_method(&self, cls: &Class, method_name: &Name) -> ClassSynthesizedField {
         let params = vec![self.class_self_param(cls, false)];
         let ret = self.heap.mk_class_type(self.stdlib.str().clone());
-        ClassSynthesizedField::new(self.heap.mk_function(Function {
-            signature: Callable::list(ParamList::new(params), ret),
-            metadata: FuncMetadata::method(self, cls, method_name.clone()),
-        }))
+        ClassSynthesizedField::new(self.synthesized_method(cls, method_name.clone(), params, ret))
     }
 
     /// Returns the primary key type of the related model.

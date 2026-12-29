@@ -658,6 +658,19 @@ class B(A):
 );
 
 testcase!(
+    test_custom_iter_returning_non_iterator,
+    r#"
+from typing import NamedTuple
+class NT(NamedTuple):
+    x: int
+    def __iter__(self) -> int: ...  # E: overrides parent class `NamedTupleFallback` in an inconsistent manner
+def f(nt: NT):
+    for x in nt:  # E: Type `NT` is not iterable
+        pass
+    "#,
+);
+
+testcase!(
     test_custom_iter,
     r#"
 from typing import assert_type, Iterator, NamedTuple
@@ -667,6 +680,8 @@ class NT(NamedTuple):
 nt = NT(0)
 for x in nt:
     assert_type(x, str)
+assert_type((*nt,), tuple[str, ...])
+assert_type([*nt], list[str])
     "#,
 );
 
@@ -1143,6 +1158,29 @@ def arbitrary_method(_name: str, _age: int, _model: type[MyCustomModelT]) -> MyC
 
 o = arbitrary_method("a", 2, ImplementedModel)
 assert_type(o, ImplementedModel)
+"#,
+);
+
+testcase!(
+    test_iterate_type_var_of_tuple_class,
+    r#"
+from typing import Iterator, NamedTuple, assert_type
+
+class A(NamedTuple):
+    x: int
+    y: str
+
+class B(tuple[int, str]):
+    def __iter__(self) -> Iterator[bytes]: ...  # E: Class member `B.__iter__` overrides parent class `tuple`
+
+def f[T: A, U: B](a: T, b: U) -> None:
+    x, y = a
+    assert_type(x, int)
+    assert_type(y, str)
+    assert_type((*a,), tuple[int, str])
+    for i in b:
+        assert_type(i, bytes)
+    assert_type((*b,), tuple[bytes, ...])
 "#,
 );
 

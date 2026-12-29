@@ -89,6 +89,13 @@ impl VarianceSource<'_> {
             Self::DataField(name) => VarianceSource::DataField(Cow::Owned(name.into_owned())),
         }
     }
+
+    fn member_name(&self) -> Option<&Name> {
+        match self {
+            Self::Base(_) => None,
+            Self::Method(name, _) | Self::DataField(name) => Some(name),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -161,6 +168,11 @@ impl VarianceRequirement {
                 self.contravariant = Some(witness);
             }
         }
+    }
+
+    fn compatible(&self) -> bool {
+        self.declared
+            .is_none_or(|declared| declared.union(self.variance) == declared)
     }
 }
 
@@ -443,7 +455,7 @@ impl<Ans: LookupAnswer> AnswersSolver<'_, '_, Ans> {
                     }
                     _ => false,
                 };
-                match q.restriction(self) {
+                match &*q.restriction(self) {
                     Restriction::Bound(bound) => absorbs_bound(bound),
                     Restriction::Constraints(bounds) => {
                         !bounds.is_empty() && bounds.iter().all(absorbs_bound)
@@ -1028,7 +1040,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             && tparams.iter().any(|param| {
                 param.kind() == QuantifiedKind::TypeVar && declared_variance(param).is_some()
             });
-        let incompatible = |declared: Variance, required| declared.union(required) != declared;
         if !protocol
             && !tparams.iter().any(|q| {
                 matches!(
@@ -1054,7 +1065,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 // Decide from the snapshot the collection classified against, so the
                 // verdict and the recorded uses cannot disagree.
                 let declared = requirement.declared;
-                let invalid = declared.is_some_and(|declared| incompatible(declared, variance));
+                let invalid = !requirement.compatible();
                 // This is a protocol advice convention, not a constraint on the parameter.
                 let suggested = match variance {
                     Variance::Bivariant => Variance::Covariant,
@@ -1081,97 +1092,147 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.variance_requirements(selection, class, tparams, &env)
             });
 
-        for (idx, param, declared, suggested, invalid) in invalid {
-            let full = required
+        for (idx, param, declared_variance, suggested_variance, invalid) in invalid {
+            let variance_requirement = required
                 .get(param)
                 .expect("the readout includes every root parameter");
-            let (kind, witnesses) = if !invalid {
-                (ErrorKind::VarianceMismatch, full)
-            } else if let Some(reduced) = &without_fields {
-                let reduced = reduced
+            let param_name = param.name();
+            let param_name = if tparams
+                .iter()
+                .filter(|p| p.name() == param_name)
+                .nth(1)
+                .is_some()
+            {
+                format!("`{param_name}` (parameter {})", idx + 1)
+            } else {
+                format!("`{param_name}`")
+            };
+            let declared_variance =
+                declared_variance.expect("variance diagnostics check an explicit declaration");
+            if invalid {
+                let reduced_variance_requirement = without_fields
+                    .as_ref()
+                    .expect("the reduced readout exists when any parameter is invalid")
                     .get(param)
                     .expect("the reduced readout has the same root parameters");
-                if reduced
-                    .declared
-                    .is_some_and(|declared| incompatible(declared, reduced.variance))
-                {
-                    (ErrorKind::InvalidVariance, reduced)
-                } else {
-                    (ErrorKind::InvalidVarianceDataField, full)
-                }
-            } else {
-                (ErrorKind::InvalidVariance, full)
-            };
-            let name = param.name();
-            let name = if tparams.iter().filter(|p| p.name() == name).nth(1).is_some() {
-                format!("`{name}` (parameter {})", idx + 1)
-            } else {
-                format!("`{name}`")
-            };
-            let class_name = class.name(self);
-            let declared = declared.expect("variance diagnostics check an explicit declaration");
-            if invalid {
-                // Report every contradicting use at its own range so that suppressing one
-                // offending site leaves the others reported.
-                assert!(
-                    !witnesses.bad_uses.is_empty(),
-                    "an invalid aggregate has at least one contradicting use"
+                self.report_invalid_variance(
+                    class,
+                    declared_variance,
+                    variance_requirement,
+                    reduced_variance_requirement,
+                    param,
+                    &param_name,
+                    &env,
+                    errors,
                 );
-                let mut reported: SmallSet<TextRange> = SmallSet::new();
-                for witness in &witnesses.bad_uses {
-                    let (range, subject) = self.variance_witness(class, &witness.source);
-                    let sites = match &witness.source {
-                        // Root data fields are omitted from the reduced readout, so their
-                        // source witnesses always belong to the full coefficients.
-                        VarianceSource::DataField(field) => self.data_field_sites(
-                            class,
-                            field,
-                            param,
-                            declared,
-                            &env,
-                            witness.variance,
-                        ),
-                        VarianceSource::Base(_) | VarianceSource::Method(..) => None,
-                    };
-                    // Synthetic members have no source range; ordinary sites need no allocation.
-                    let fallback = [(range.unwrap_or_else(|| class.range(self)), witness.variance)];
-                    for &(range, variance) in sites.as_deref().unwrap_or(&fallback) {
-                        if !reported.insert(range) {
-                            continue;
-                        }
-                        errors
-                            .error_builder(
-                                range,
-                                kind,
-                                format!(
-                                    "Type variable {name} in class `{class_name}` is declared {declared}, but is used in {variance} position",
-                                ),
-                            )
-                            .with_detail(format!(
-                                "{subject} uses this type variable in {variance} position",
-                            ))
-                            .emit();
-                    }
-                }
-                continue;
-            }
-            let message = format!(
-                "Type variable {name} in class `{class_name}` is declared as {declared}, but could be {suggested} based on its usage"
-            );
-            let mut error = errors.error_builder(class.range(self), kind, message);
-            for witness in witnesses.witnesses() {
-                let (range, subject) = self.variance_witness(class, &witness.source);
-                let detail = format!(
-                    "{subject} uses this type variable in {} position",
-                    witness.variance
+            } else {
+                self.report_variance_mismatch(
+                    class,
+                    declared_variance,
+                    suggested_variance,
+                    variance_requirement,
+                    &param_name,
+                    errors,
                 );
-                if let Some(range) = range {
-                    error = error.with_annotation(range, detail.clone());
-                }
-                error = error.with_detail(detail);
             }
-            error.emit();
         }
+    }
+
+    fn report_invalid_variance(
+        &self,
+        class: &Class,
+        declared_variance: Variance,
+        full_variance_requirement: &VarianceRequirement,
+        reduced_variance_requirement: &VarianceRequirement,
+        param: &Quantified,
+        param_name: &str,
+        env: &SmallMap<Class, SmallMap<Quantified, InferenceState>>,
+        errors: &ErrorCollector,
+    ) {
+        let valid_without_data_fields = reduced_variance_requirement.compatible();
+        let variance_requirement = if valid_without_data_fields {
+            full_variance_requirement
+        } else {
+            // The variance would still be invalid with data fields removed, so we can drop them
+            // for error reporting.
+            reduced_variance_requirement
+        };
+        // Report every contradicting use at its own range so that suppressing one
+        // offending site leaves the others reported.
+        assert!(
+            !variance_requirement.bad_uses.is_empty(),
+            "an invalid aggregate has at least one contradicting use"
+        );
+        let class_name = class.name(self);
+        let mut reported: SmallSet<TextRange> = SmallSet::new();
+        for witness in &variance_requirement.bad_uses {
+            let (range, subject) = self.variance_witness(class, &witness.source);
+            let error_kind = if valid_without_data_fields {
+                ErrorKind::InvalidVarianceDataField
+            } else if witness.source.member_name() == Some(&dunder::INIT_SUBCLASS) {
+                ErrorKind::InvalidVarianceInitSubclass
+            } else {
+                ErrorKind::InvalidVariance
+            };
+            let data_field_sites = match &witness.source {
+                // Root data fields are omitted from the reduced readout, so their
+                // source witnesses always belong to the full coefficients.
+                VarianceSource::DataField(field) => self.data_field_sites(
+                    class,
+                    field,
+                    param,
+                    declared_variance,
+                    env,
+                    witness.variance,
+                ),
+                VarianceSource::Base(_) | VarianceSource::Method(..) => None,
+            };
+            // Synthetic members have no source range; ordinary sites need no allocation.
+            let fallback = [(range.unwrap_or_else(|| class.range(self)), witness.variance)];
+            for &(range, variance) in data_field_sites.as_deref().unwrap_or(&fallback) {
+                if !reported.insert(range) {
+                    continue;
+                }
+                errors.error_builder(
+                    range,
+                    error_kind,
+                    format!(
+                        "Type variable {param_name} in class `{class_name}` is declared {declared_variance}, but is used in {variance} position",
+                    ),
+                ).with_detail(format!(
+                    "{subject} uses this type variable in {variance} position",
+                )).emit();
+            }
+        }
+    }
+
+    fn report_variance_mismatch(
+        &self,
+        class: &Class,
+        declared_variance: Variance,
+        suggested_variance: Variance,
+        variance_requirement: &VarianceRequirement,
+        param_name: &str,
+        errors: &ErrorCollector,
+    ) {
+        let class_name = class.name(self);
+        let message = format!(
+            "Type variable {param_name} in class `{class_name}` is declared as {declared_variance}, but could be {suggested_variance} based on its usage"
+        );
+        let mut error =
+            errors.error_builder(class.range(self), ErrorKind::VarianceMismatch, message);
+        for witness in variance_requirement.witnesses() {
+            let (range, subject) = self.variance_witness(class, &witness.source);
+            let detail = format!(
+                "{subject} uses this type variable in {} position",
+                witness.variance
+            );
+            if let Some(range) = range {
+                error = error.with_annotation(range, detail.clone());
+            }
+            error = error.with_detail(detail);
+        }
+        error.emit();
     }
 
     /// Where a data field that joins class-body definitions contradicts `declared`: each owned
@@ -1313,7 +1374,7 @@ mod tests {
                     .next()
                     .unwrap()
                     .clone();
-                let member = Type::Quantified(Box::new(q));
+                let member = Type::Quantified(q);
                 let specialized = specialized_object.to_type();
                 // A constrained object is not the top type.
                 assert!(!solver.variance_absorbs(&specialized, &member));
@@ -1363,7 +1424,7 @@ class Data(Generic[Co, U]): ...
                     ClassType::new(class, TArgs::new(params, vec![arg, Type::None])).to_type()
                 };
                 let want = apply(params.dupe(), object.clone());
-                let got = apply(params.dupe(), Type::Quantified(Box::new(co.clone())));
+                let got = apply(params.dupe(), Type::Quantified(co.clone()));
                 assert!(solver.variance_absorbs(&want, &got));
                 let stale = Quantified::type_var(
                     co.name().clone(),
@@ -1389,7 +1450,7 @@ class Data(Generic[Co, U]): ...
                     // Coefficients require aligned, current parameter declarations.
                     assert!(!solver.variance_absorbs(
                         &want,
-                        &apply(snapshot.dupe(), Type::Quantified(Box::new(co.clone())))
+                        &apply(snapshot.dupe(), Type::Quantified(co.clone()))
                     ));
                     assert!(!solver.variance_absorbs(&apply(snapshot, object.clone()), &got));
                 }

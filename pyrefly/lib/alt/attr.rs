@@ -597,6 +597,23 @@ impl AttributeBase1 {
     fn to_attr_base(self) -> AttributeBase {
         AttributeBase(Vec1::new(self))
     }
+
+    /// The base for comparing the value with a protocol. That looks up some attributes of a class
+    /// object in its metaclass first, which has to be decided for each of several bases.
+    fn into_protocol_subset(self) -> Self {
+        match self {
+            AttributeBase1::Composite {
+                bases,
+                fallback,
+                combine,
+            } => AttributeBase1::Composite {
+                bases: bases.into_map(AttributeBase1::into_protocol_subset),
+                fallback: fallback.into_map(AttributeBase1::into_protocol_subset),
+                combine,
+            },
+            base => AttributeBase1::ProtocolSubset(Box::new(base)),
+        }
+    }
 }
 
 /// A normalized type for attribute lookup which has "class-like" lookup behavior. For example,
@@ -608,7 +625,9 @@ pub(crate) enum ClassBase {
     ClassType(ClassType),
     Quantified(Quantified, ClassType),
     SelfType(ClassType),
-    Protocol(ClassType, Type),
+    /// The class, accessed through a type that says more about its `Self`: the type that is
+    /// compared with a protocol, or a type variable that is narrowed to the class.
+    WithSelf(ClassType, Type),
 }
 
 impl ClassBase {
@@ -618,7 +637,7 @@ impl ClassBase {
             | ClassBase::ClassType(c)
             | ClassBase::Quantified(_, c)
             | ClassBase::SelfType(c)
-            | ClassBase::Protocol(c, _) => c,
+            | ClassBase::WithSelf(c, _) => c,
         }
     }
 
@@ -632,7 +651,7 @@ impl ClassBase {
             ClassBase::ClassType(c)
             | ClassBase::Quantified(_, c)
             | ClassBase::SelfType(c)
-            | ClassBase::Protocol(c, _) => Some(c.targs()),
+            | ClassBase::WithSelf(c, _) => Some(c.targs()),
         }
     }
 
@@ -642,7 +661,7 @@ impl ClassBase {
             ClassBase::ClassType(c) => heap.mk_type_of(heap.mk_class_type(c)),
             ClassBase::Quantified(q, _) => heap.mk_type_of(q.to_type(heap)),
             ClassBase::SelfType(c) => heap.mk_type_of(heap.mk_self_type(c)),
-            ClassBase::Protocol(_, self_type) => heap.mk_type_of(self_type),
+            ClassBase::WithSelf(_, self_type) => heap.mk_type_of(self_type),
         }
     }
 
@@ -652,7 +671,7 @@ impl ClassBase {
             ClassBase::ClassType(c) => heap.mk_class_type(c),
             ClassBase::Quantified(q, _) => q.to_type(heap),
             ClassBase::SelfType(c) => heap.mk_self_type(c),
-            ClassBase::Protocol(_, self_type) => self_type,
+            ClassBase::WithSelf(_, self_type) => self_type,
         }
     }
 }
@@ -975,6 +994,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             None,
             "attr::check_assign_to_attribute_and_infer_narrow",
         )
+    }
+
+    /// Record the getter that a read of a narrowed property runs. The narrowed type is the type
+    /// of the read, so inferring it does not look up the property.
+    pub(crate) fn record_narrowed_property_getter(
+        &self,
+        base: &Type,
+        attr_name: &Name,
+        range: TextRange,
+    ) {
+        let Some(attr_base) = self.as_attribute_base(base.clone()) else {
+            return;
+        };
+        let (found, _, _) = self.lookup_attr(attr_base, attr_name).decompose();
+        for (attr, _, _) in found {
+            if let Attribute::ClassAttribute(ClassAttribute::Property(getter, _, _)) = attr {
+                self.record_property_getter(range, &getter);
+            }
+        }
     }
 
     /// If `attr_name` on `base_type` resolves to a property or descriptor with a setter,
@@ -1673,11 +1711,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if let Some(got_attrs) = self
             .as_attribute_base(got.clone())
             .map(|got_base| {
-                let got_base = AttributeBase(
-                    got_base
-                        .0
-                        .mapped(|base| AttributeBase1::ProtocolSubset(Box::new(base))),
-                );
+                let got_base =
+                    AttributeBase(got_base.0.mapped(AttributeBase1::into_protocol_subset));
                 self.lookup_attr(got_base, attr_name)
             })
             .and_then(|lookup_result| {
@@ -1724,7 +1759,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             continue;
                         }
                         let res = self.is_attribute_subset(got_attr, &want, is_subset);
-                        self.exit_protocol_member_check(&guard_key);
+                        self.exit_protocol_member_check(guard_key);
                         res
                     } else {
                         // Filter overloaded got-side methods by self-type so the subset
@@ -1943,7 +1978,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let projected;
             let attribute = if let Attribute::ClassAttribute(ClassAttribute::Descriptor(
                 desc,
-                DescriptorBase::Instance(_) | DescriptorBase::SelfInstance(_),
+                DescriptorBase::Instance { .. } | DescriptorBase::MetaclassInstance { .. },
             )) = attribute
             {
                 projected = Attribute::class_attribute(self.descriptor_as_attribute(desc)?);
@@ -2306,6 +2341,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             AttributeBase1::Quantified(q, bound) => {
                 match self.get_bounded_quantified_attribute(q.clone(), bound, attr_name) {
                     Some(attr) => acc.found_class_attribute(attr, base),
+                    None if self
+                        .get_metadata_for_class(bound.class_object())
+                        .has_base_any() =>
+                    {
+                        acc.found_type(self.heap.mk_any_implicit(), base)
+                    }
                     None => {
                         acc.not_found(NotFoundOn::ClassInstance(bound.class_object().dupe(), base))
                     }
@@ -2892,19 +2933,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 self.as_attribute_base1(self.get_type_alias(&ta).as_value(self.stdlib), acc)
             }
             Type::UntypedAlias(ta) => self.as_attribute_base1(self.untype_alias(&ta), acc),
-            Type::QuantifiedValue(q) => acc.push(AttributeBase1::QuantifiedValue(*q)),
+            Type::QuantifiedValue(q) => acc.push(AttributeBase1::QuantifiedValue(q)),
             Type::Module(module) => acc.push(AttributeBase1::Module(module)),
-            Type::TypeVar(_) => acc.push(AttributeBase1::ClassInstance(
-                self.stdlib.type_var().clone(),
+            Type::TypeVar(t) => acc.push(AttributeBase1::ClassInstance(
+                t.kind().class_type(self.stdlib).clone(),
             )),
             Type::Sentinel(_) => acc.push(AttributeBase1::ClassInstance(
                 self.stdlib.sentinel().clone(),
-            )),
-            Type::ParamSpec(_) => acc.push(AttributeBase1::ClassInstance(
-                self.stdlib.param_spec().clone(),
-            )),
-            Type::TypeVarTuple(_) => acc.push(AttributeBase1::ClassInstance(
-                self.stdlib.type_var_tuple().clone(),
             )),
             Type::Args(_) => acc.push(AttributeBase1::ClassInstance(
                 self.stdlib.param_spec_args_as_tuple(self.heap),
@@ -3003,13 +3038,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.as_attribute_base1(ty, acc)
                 }
             }
-            Type::Quantified(quantified) => match quantified.restriction(self) {
+            Type::Quantified(quantified) => match &*quantified.restriction(self) {
                 Restriction::Bound(ty) => {
                     let mut use_fallback = false;
                     if let Some(base) = self.as_attribute_base(ty.clone()) {
                         for base1 in base.0 {
                             if let Some(quantified_base) = self
-                                .attribute_base_for_bounded_quantified((*quantified).clone(), base1)
+                                .attribute_base_for_bounded_quantified(quantified.clone(), base1)
                             {
                                 acc.push(quantified_base);
                             } else {
@@ -3019,7 +3054,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                     if use_fallback {
                         acc.push(AttributeBase1::Quantified(
-                            (*quantified).clone(),
+                            quantified.clone(),
                             self.stdlib.object().clone(),
                         ));
                     }
@@ -3031,7 +3066,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             for base1 in base.0 {
                                 if let Some(quantified_base) = self
                                     .attribute_base_for_bounded_quantified(
-                                        (*quantified).clone(),
+                                        quantified.clone(),
                                         base1,
                                     )
                                 {
@@ -3044,7 +3079,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                     if use_fallback {
                         acc.push(AttributeBase1::Quantified(
-                            (*quantified).clone(),
+                            quantified.clone(),
                             self.stdlib.object().clone(),
                         ));
                     }
@@ -3059,7 +3094,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         for base1 in base.0 {
                             acc.push(
                                 self.attribute_base_for_bounded_quantified(
-                                    (*quantified).clone(),
+                                    quantified.clone(),
                                     base1,
                                 )
                                 .expect(
@@ -3070,14 +3105,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                 }
                 Restriction::Unrestricted => acc.push(AttributeBase1::Quantified(
-                    (*quantified).clone(),
+                    quantified.clone(),
                     self.stdlib.object().clone(),
                 )),
             },
             Type::Intersect(_)
                 if let Some((q, Some(Type::ClassType(cls)))) = ty.as_quantified() =>
             {
-                acc.push(AttributeBase1::Quantified(q.clone(), cls.clone()));
+                acc.push(self.narrowed_type_var_base(q, cls, &AttributeBase1::Quantified));
             }
             Type::Overloaded(branches) => {
                 let mut acc_branches = Vec::new();
@@ -3135,6 +3170,29 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         }
     }
 
+    /// The attributes of a type variable that is narrowed to `cls`. If `cls` does not inherit from
+    /// the class that bounds the type variable, these are the attributes of both classes.
+    fn narrowed_type_var_base(
+        &self,
+        q: &Quantified,
+        cls: &ClassType,
+        base: &dyn Fn(Quantified, ClassType) -> AttributeBase1,
+    ) -> AttributeBase1 {
+        let narrowed = base(q.clone(), cls.clone());
+        match &*q.restriction(self) {
+            Restriction::Bound(Type::ClassType(bound))
+                if !self.has_superclass(cls.class_object(), bound.class_object()) =>
+            {
+                AttributeBase1::Composite {
+                    bases: vec![narrowed.clone(), base(q.clone(), bound.clone())],
+                    fallback: vec![narrowed],
+                    combine: Combine::Intersect,
+                }
+            }
+            _ => narrowed,
+        }
+    }
+
     /// `as_attribute_base1` helper for `Type::Type(ty)`.
     fn as_attribute_base1_of_type(&self, ty: Type, acc: &mut Vec<AttributeBase1>) {
         match ty {
@@ -3156,12 +3214,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     self.stdlib.typed_dict_fallback().clone(),
                 )))
             }
-            Type::LiteralString(_) => acc.push(AttributeBase1::ClassObject(ClassBase::ClassType(
-                self.stdlib.str().clone(),
-            ))),
-            Type::Literal(lit) => acc.push(AttributeBase1::ClassObject(ClassBase::ClassType(
-                lit.value.general_class_type(self.stdlib).clone(),
-            ))),
+            Type::Literal(_) | Type::LiteralString(_) | Type::None
+                if let Some(class) = ty.general_class_type(self) =>
+            {
+                acc.push(AttributeBase1::ClassObject(ClassBase::ClassType(
+                    class.into_owned(),
+                )))
+            }
             Type::Tuple(tuple) => acc.push(AttributeBase1::GenericAlias(ClassBase::ClassType(
                 self.erase_tuple_type(tuple),
             ))),
@@ -3176,14 +3235,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     .clone();
                 acc.push(AttributeBase1::ClassObject(ClassBase::ClassType(metaclass)))
             }
-            Type::Quantified(quantified) => match quantified.restriction(self) {
+            Type::Quantified(quantified) => match &*quantified.restriction(self) {
                 Restriction::Bound(ty) => {
                     let mut use_fallback = false;
                     if let Some(base) = self.as_attribute_base(ty.clone()) {
                         for base1 in base.0 {
                             if let Some(quantified_base) = self
                                 .attribute_base_for_type_of_bounded_quantified(
-                                    (*quantified).clone(),
+                                    quantified.clone(),
                                     base1,
                                 )
                             {
@@ -3195,7 +3254,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                     if use_fallback {
                         acc.push(AttributeBase1::ClassObject(ClassBase::Quantified(
-                            (*quantified).clone(),
+                            quantified.clone(),
                             self.stdlib.object().clone(),
                         )));
                     }
@@ -3207,7 +3266,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                             for base1 in base.0 {
                                 if let Some(quantified_base) = self
                                     .attribute_base_for_type_of_bounded_quantified(
-                                        (*quantified).clone(),
+                                        quantified.clone(),
                                         base1,
                                     )
                                 {
@@ -3220,7 +3279,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     }
                     if use_fallback {
                         acc.push(AttributeBase1::ClassObject(ClassBase::Quantified(
-                            (*quantified).clone(),
+                            quantified.clone(),
                             self.stdlib.object().clone(),
                         )));
                     }
@@ -3237,14 +3296,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                                 "shape-extension upper-bound members have class-instance bases",
                             );
                             acc.push(AttributeBase1::ClassObject(ClassBase::Quantified(
-                                (*quantified).clone(),
+                                quantified.clone(),
                                 cls,
                             )));
                         }
                     }
                 }
                 Restriction::Unrestricted => acc.push(AttributeBase1::ClassObject(
-                    ClassBase::Quantified((*quantified).clone(), self.stdlib.object().clone()),
+                    ClassBase::Quantified(quantified.clone(), self.stdlib.object().clone()),
                 )),
             },
             Type::Any(style) => acc.push(AttributeBase1::TypeAny(style)),
@@ -3294,14 +3353,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 ),
                 _ => {}
             },
-            Type::TypeVar(_) => acc.push(AttributeBase1::ClassObject(ClassBase::ClassType(
-                self.stdlib.type_var().clone(),
-            ))),
-            Type::ParamSpec(_) => acc.push(AttributeBase1::ClassObject(ClassBase::ClassType(
-                self.stdlib.param_spec().clone(),
-            ))),
-            Type::TypeVarTuple(_) => acc.push(AttributeBase1::ClassObject(ClassBase::ClassType(
-                self.stdlib.type_var_tuple().clone(),
+            Type::TypeVar(t) => acc.push(AttributeBase1::ClassObject(ClassBase::ClassType(
+                t.kind().class_type(self.stdlib).clone(),
             ))),
             Type::QuantifiedValue(q) => acc.push(AttributeBase1::ClassObject(
                 ClassBase::ClassType(q.class_type(self.stdlib).clone()),
@@ -3317,9 +3370,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             ))),
             Type::KwargsValue(_) => acc.push(AttributeBase1::ClassObject(ClassBase::ClassType(
                 self.stdlib.param_spec_kwargs().clone(),
-            ))),
-            Type::None => acc.push(AttributeBase1::ClassObject(ClassBase::ClassType(
-                self.stdlib.none_type().clone(),
             ))),
             Type::Function(_) | Type::Callable(_) | Type::Overload(_) => {
                 acc.push(AttributeBase1::ClassObject(ClassBase::ClassType(
@@ -3346,6 +3396,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 for ty in u.members {
                     self.as_attribute_base1(self.heap.mk_type_of(ty), acc)
                 }
+            }
+            Type::Intersect(_)
+                if let Some((q, Some(Type::ClassType(cls)))) = ty.as_quantified() =>
+            {
+                acc.push(self.narrowed_type_var_base(q, cls, &|_, cls| {
+                    AttributeBase1::ClassObject(ClassBase::WithSelf(cls, ty.clone()))
+                }));
             }
             Type::Intersect(intersect) => {
                 // TODO(rechen): implement attribute access on `type[A & B]`
@@ -3707,13 +3764,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         res: &mut Vec<AttrInfo>,
     ) {
         self.completions_class(cls.class_object(), expected_attribute_name, res);
-        if let Some(queryset) = self.django_forwarded_queryset(cls) {
+        for forwarded_cls in self.django_forwarded_classes(cls) {
             let mut forwarded = Vec::new();
-            self.completions_class(
-                queryset.class_object(),
-                expected_attribute_name,
-                &mut forwarded,
-            );
+            self.completions_class(&forwarded_cls, expected_attribute_name, &mut forwarded);
             for info in forwarded {
                 if !res.iter().any(|existing| existing.name == info.name)
                     && self.get_instance_attribute(cls, &info.name).is_some()

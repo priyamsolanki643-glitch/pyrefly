@@ -7,7 +7,6 @@
 
 //! Many of these tests come from <https://typing.readthedocs.io/en/latest/spec/generics.html#paramspec>.
 
-use crate::test::util::TestEnv;
 use crate::testcase;
 
 testcase!(
@@ -692,23 +691,6 @@ assert_type(run_sync(greet, 1, "Alice"), str)
 );
 
 testcase!(
-    test_functools_partial_reassignment_paramspec_strict,
-    TestEnv::new().enable_strict_callable_subtyping(),
-    r#"
-import functools
-from collections.abc import Callable
-from typing import ParamSpec, TypeVar
-
-P = ParamSpec("P")
-T = TypeVar("T")
-
-def run_sync(func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-    func = functools.partial(func, *args, **kwargs)  # E: `partial[T]` is not assignable to variable `func` with type `(ParamSpec(P)) -> T`
-    return func()  # E: Expected *-unpacked P.args and **-unpacked P.kwargs
-"#,
-);
-
-testcase!(
     test_param_spec_empty,
     r#"
 def foo[**P](x: int = 0, *args: P.args, **kwargs: P.kwargs):
@@ -1170,4 +1152,31 @@ def f(cb: Callable[Concatenate[int, P], None], *args: P.args, **kwargs: P.kwargs
     cb(1 + "a")  # E: Expected *-unpacked P.args and **-unpacked P.kwargs # E: `+` is not supported between `Literal[1]` and `Literal['a']`
     cb("wrong")  # E: Expected *-unpacked P.args and **-unpacked P.kwargs # E: Argument `Literal['wrong']` is not assignable to parameter with type `int`
 "#,
+);
+
+// See https://github.com/pyrefly-org/pyrefly/issues/5769
+testcase!(
+    test_overload_default_before_paramspec_args,
+    r#"
+from typing import Callable, Literal, ParamSpec, assert_type, overload
+
+P = ParamSpec("P")
+
+@overload
+def f(g: Callable[P, None], flag: Literal[False] = False, *args: P.args, **kwargs: P.kwargs) -> int: ...
+@overload
+def f(g: Callable[P, None], flag: Literal[True], *args: P.args, **kwargs: P.kwargs) -> str: ...
+def f(g: Callable[P, None], flag: bool = False, *args: P.args, **kwargs: P.kwargs) -> int | str: ...
+
+def no_args() -> None: ...
+def keyword_only(*, key: str) -> None: ...
+def positional(x: int) -> None: ...
+
+assert_type(f(no_args), int)
+assert_type(f(no_args, True), str)
+assert_type(f(keyword_only, key=""), int)
+assert_type(f(positional, False, 1), int)
+f()  # E: No matching overload
+f(positional)  # E: Missing argument `x`
+    "#,
 );

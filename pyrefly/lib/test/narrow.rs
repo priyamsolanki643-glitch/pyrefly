@@ -315,6 +315,84 @@ def f(x: str | None):
 );
 
 testcase!(
+    test_comparison_narrows_right_operand,
+    r#"
+from typing import assert_type, Literal
+def f(x: Literal[0, 1], y: str | None, t: tuple[int] | tuple[int, int], z: int | str):
+    if 0 == x:
+        assert_type(x, Literal[0])
+    else:
+        assert_type(x, Literal[1])
+    if None is not y:
+        assert_type(y, str)
+    else:
+        assert_type(y, None)
+    if 1 == len(t):
+        assert_type(t, tuple[int])
+    if int == type(z):
+        assert_type(z, int)
+    if 1 < len(t):
+        assert_type(t, tuple[int, int])
+    else:
+        assert_type(t, tuple[int])
+def g(x: Literal[0, 1], y: Literal[0]):
+    if y != x:
+        assert_type(x, Literal[1])
+    "#,
+);
+
+testcase!(
+    test_comparison_of_two_type_calls,
+    r#"
+from typing import assert_type
+def f(x: int | str, y: int):
+    if type(x) is type(y):
+        assert_type(x, int)
+    if type(y) == type(x):
+        assert_type(x, int)
+class C:
+    def __init__(self, v: int) -> None:
+        self.v = v
+    def __eq__(self, other: object) -> bool:
+        if type(other) is type(self):
+            return self.v == other.v
+        return NotImplemented
+    "#,
+);
+
+testcase!(
+    test_comparison_keeps_class_on_right,
+    r#"
+from typing import Any, reveal_type
+def f(x: int | Any, cls: type, t: type[Any]):
+    if type(x) is str:
+        reveal_type(str)  # E: revealed type: type[str]
+    if cls is str:
+        reveal_type(str)  # E: revealed type: type[str]
+    if t is int:
+        reveal_type(int)  # E: revealed type: type[int]
+    "#,
+);
+
+testcase!(
+    test_negated_comparison_of_two_attributes_of_one_name,
+    r#"
+from typing import Final, Literal, assert_type
+class C:
+    A: Final = "a"
+    state: Literal["a", "b"]
+    def f(self) -> None:
+        if self.state != self.A:
+            return
+        assert_type(self.state, Literal["a"])
+    def g(self) -> None:
+        if self.state == self.A:
+            return
+        assert_type(self.state, Literal["b"])
+    "#,
+);
+
+testcase!(
     test_is_not_none_type,
     r#"
 from typing import assert_type
@@ -409,6 +487,109 @@ assert_type(UNSET, Literal[UnsetType.UNSET])
 def f(x: int | UnsetType) -> None:
     if x is UNSET:
         assert_type(x, Literal[UnsetType.UNSET])
+    "#,
+);
+
+testcase!(
+    test_is_not_single_member_enum_instance,
+    r#"
+from typing import Literal, assert_type
+import enum
+
+class Missing(enum.Enum):
+    MISSING = 1
+
+def f(x: int | Literal[Missing.MISSING], m: Missing) -> None:
+    if x is not m:
+        assert_type(x, int)
+    "#,
+);
+
+testcase!(
+    test_is_not_implemented,
+    r#"
+from typing import reveal_type
+def f(x: int) -> None:
+    if NotImplemented is x:
+        # Note: we can't use `assert_type` here due to
+        # https://github.com/pyrefly-org/pyrefly/issues/6109
+        reveal_type(NotImplemented)  # E: revealed type: NotImplementedType
+    "#,
+);
+
+// A class object is the only value of its type, so a narrow that rules it out shows only that
+// the branch is unreachable. `cls`, a value of type `type[E]`, is still narrowed to `Never`.
+testcase!(
+    test_impossible_narrow_keeps_class_object,
+    r#"
+from enum import Enum
+from typing import Never, assert_type
+class E(Enum):
+    A = 1
+    B = 2
+def f(x: E) -> None:
+    if x == E.A:
+        pass
+    elif E.B == x:
+        pass
+    else:
+        assert_type(E, type[E])
+def g(x: E) -> None:
+    if x is E.A:
+        pass
+    elif E.B is x:
+        pass
+    else:
+        assert_type(E, type[E])
+def h(x: E, cls: type[E]) -> None:
+    if x == E.A:
+        pass
+    elif cls.B == x:
+        pass
+    else:
+        assert_type(cls, Never)
+def k(cls: type[int]) -> None:
+    if E is cls:
+        assert_type(E, type[E])
+    "#,
+);
+
+// `y` holds a class object only after `isinstance(y, type)`, so ruling out that class still
+// narrows `y` to `Never`, and the class drops out of `y`'s type after the `return`.
+testcase!(
+    test_impossible_narrow_of_narrowed_class_object,
+    r#"
+from typing import assert_type
+def f(x: dict[str, int]) -> None:
+    y = ValueError if x else x
+    if isinstance(y, type) and issubclass(y, Exception):
+        return
+    assert_type(y, dict[str, int])
+def g(x: dict[str, int]) -> None:
+    y = ValueError if x else x
+    if isinstance(y, type):
+        if issubclass(y, Exception):
+            return
+    assert_type(y, dict[str, int])
+    "#,
+);
+
+testcase!(
+    test_impossible_narrow_keeps_module,
+    TestEnv::one(
+        "config",
+        "from typing import Final\nA: Final = 'a'\nB: Final = 'b'"
+    ),
+    r#"
+from typing import Literal, assert_type
+import config
+def f(x: Literal["a", "b"]) -> None:
+    if x == config.A:
+        pass
+    elif config.B == x:
+        pass
+    else:
+        assert_type(config.A, Literal["a"])
     "#,
 );
 
@@ -1101,6 +1282,24 @@ def generic(xs: list[int], ys: list[Any]) -> None:
 def union_lhs(xs: list[int] | None, ys: list[Any]) -> None:
     if xs is ys:
         assert_type(xs, list[int])
+    "#,
+);
+
+testcase!(
+    test_is_class_object_by_type_any,
+    r#"
+# We explicitly test for `builtins.str` and `builtins.int` because the test
+# narrows the local `str` and `int` names.
+import builtins
+from typing import Any, assert_type
+
+def bare_type(cls: type) -> None:
+    if str is cls:
+        assert_type(str, type[builtins.str])
+
+def type_any(cls: type[Any]) -> None:
+    if int is cls:
+        assert_type(int, type[builtins.int])
     "#,
 );
 
@@ -2961,6 +3160,26 @@ class MyTest(TestCase):
 );
 
 testcase!(
+    test_unittest_assert_narrows_like_comparison,
+    r#"
+from typing import TypedDict, assert_type
+from unittest import TestCase
+class A(TypedDict, closed=True):
+    a: int
+class B(TypedDict, closed=True):
+    b: int
+class MyTest(TestCase):
+    def test_len(self, t: tuple[int] | tuple[int, int]) -> None:
+        self.assertEqual(len(t), 1)
+        assert_type(t, tuple[int])
+
+    def test_key(self, d: A | B) -> None:
+        self.assertIn("a", d)
+        assert_type(d, A)
+"#,
+);
+
+testcase!(
     test_in_mapping_narrows_key,
     r#"
 from typing import assert_type
@@ -3806,6 +4025,20 @@ def test(x: tuple[int, int], y: tuple[int, *tuple[int, ...], int], z: tuple[int,
         assert_type(u, Never)
     else:
         assert_type(u, tuple[int, int] | tuple[int, *tuple[int, ...], int] | tuple[int, ...])
+"#,
+);
+
+testcase!(
+    test_narrow_len_out_of_range_literal,
+    r#"
+from typing import assert_type, Never
+def test(x: tuple[int, int]) -> None:
+    if len(x) == -1:
+        assert_type(x, Never)
+    if len(x) <= -1:
+        assert_type(x, Never)
+    if len(x) < 100000000000000000000:
+        assert_type(x, tuple[int, int])
 "#,
 );
 
@@ -5096,6 +5329,27 @@ def f2(x: dict[str, int]):
     if val:
         assert_type(x.get("k"), int | None)
     "#,
+);
+
+// When only one branch assigns `z = y`, testing `z` narrows `y` too. Two conditions of a
+// comprehension that test `z` must not give their narrows of `y` the same key.
+testcase!(
+    test_repeated_comprehension_conditions_narrow_assigned_name,
+    r#"
+from typing import Literal, assert_type
+def repeated(x: bool, y: int | None) -> None:
+    if x:
+        z = y
+    [assert_type(y, int) for _ in range(3) if z if z]  # E: `z` may be uninitialized
+def negated(x: bool, y: int | None) -> None:
+    if x:
+        z = y
+    [assert_type(y, Literal[0] | None) for _ in range(3) if not z if not z]  # E: `z` may be uninitialized
+def two_clauses(x: bool, y: int | None) -> None:
+    if x:
+        z = y
+    {assert_type(y, int) for _ in range(3) if z if x for _ in range(3) if z if z}  # E: `z` may be uninitialized
+"#,
 );
 
 // Regression test for a case that used to crash pyrefly due to duplicate narrow ranges
@@ -6466,6 +6720,150 @@ def chained[T: int | str | None](value: T) -> int:
 "#,
 );
 
+// https://github.com/pyrefly-org/pyrefly/issues/6062
+testcase!(
+    test_compare_typevar_with_none,
+    r#"
+from typing import reveal_type
+
+def bounded[T: list[int] | None](x: T) -> T:
+    if x is not None:
+        reveal_type(x)  # E: revealed type: list[int] & T
+        x.append(1)
+        return x
+    reveal_type(x)  # E: revealed type: T & None
+    return x
+
+def constrained[T: (list[int], None)](x: T) -> T:
+    if x is None:
+        reveal_type(x)  # E: revealed type: T & None
+        return x
+    x.append(1)
+    return x
+
+def unbounded[T](x: T) -> T:
+    if x is None:
+        reveal_type(x)  # E: revealed type: T & None
+        x.foo  # E: Object of class `NoneType` has no attribute `foo`
+        return x
+    reveal_type(x)  # E: revealed type: T
+    return x
+
+def never_none[T: int](x: T) -> T:
+    if x is None:
+        reveal_type(x)  # E: revealed type: Never
+    return x
+"#,
+);
+
+testcase!(
+    test_compare_typevar_with_literal,
+    r#"
+from enum import Enum
+from typing import Literal, assert_never, reveal_type
+
+class Color(Enum):
+    RED = 1
+    BLUE = 2
+
+def unbounded[T](x: T) -> T:
+    if x == "a":
+        reveal_type(x)  # E: revealed type: Literal['a'] & T
+        x.foo  # E: Object of class `str` has no attribute `foo`
+    return x
+
+def literals[T: Literal["a", "b", "c"]](x: T) -> T:
+    if x in ("a", "b"):
+        reveal_type(x)  # E: revealed type: (Literal['a'] & T) | (Literal['b'] & T)
+        if x != "a":
+            reveal_type(x)  # E: revealed type: Literal['b'] & T
+        return x
+    reveal_type(x)  # E: revealed type: Literal['c'] & T
+    return x
+
+def exhaustive[T: Color](x: T) -> T:
+    if x is Color.RED:
+        reveal_type(x)  # E: revealed type: Literal[Color.RED] & T
+        return x
+    elif x == Color.BLUE:
+        reveal_type(x)  # E: revealed type: Literal[Color.BLUE] & T
+        return x
+    else:
+        assert_never(x)
+
+def disjoint[T: int](x: T) -> T:
+    if x == "a":
+        reveal_type(x)  # E: revealed type: Never
+    return x
+"#,
+);
+
+testcase!(
+    test_match_typevar_with_scalar,
+    r#"
+from typing import reveal_type
+
+def f[T](x: T) -> T:
+    match x:
+        case None:
+            reveal_type(x)  # E: revealed type: T & None
+        case 1:
+            reveal_type(x)  # E: revealed type: Literal[1] & T
+        case _:
+            reveal_type(x)  # E: revealed type: T
+    return x
+
+def g[T: str | None](x: T) -> T:
+    match x:
+        case None:
+            reveal_type(x)  # E: revealed type: T & None
+        case "a":
+            reveal_type(x)  # E: revealed type: Literal['a'] & T
+        case _:
+            reveal_type(x)  # E: revealed type: str & T
+    return x
+"#,
+);
+
+// This is not specific to comparisons: `isinstance` and `if x` give the same type.
+testcase!(
+    bug = "The check only narrows `x`, so other values of type `T` should be accepted too",
+    test_container_of_compared_typevar,
+    r#"
+from typing import reveal_type
+
+def f[T: int | None](x: T, y: T) -> list[T]:
+    if x is not None:
+        r = [x]
+        reveal_type(r)  # E: revealed type: list[int & T]
+        r.append(y)  # E: Argument `T` is not assignable to parameter `object` with type `int & T`
+        return [x]
+    return [x]
+"#,
+);
+
+testcase!(
+    test_container_of_compared_typevar_with_hint,
+    r#"
+class Box[T]:
+    def __init__(self, item: T) -> None: ...
+
+def want_list(x: list[int]) -> None: ...
+
+def f[T: int | None](x: T, y: list[int] | None) -> list[int]:
+    if x is not None:
+        want_list([x])
+        a: list[int] = [x]
+        b: dict[str, int] = {"a": x}
+        c: set[int] = {x}
+        d: list[list[int]] = [[x]]
+        e: Box[int] = Box(x)
+        g: list[int] = y or [x]
+        return [x]
+    return []
+"#,
+);
+
 // Primitive truthiness narrowing assumes builtin boolean behavior. Overrides on
 // primitive subclasses are outside that model, including through TypeVar bounds.
 testcase!(
@@ -7378,10 +7776,11 @@ def f(xs: list[float], flag: bool | None, box: Box) -> None:
 "#,
 );
 
-// `a < b < c` is `a < b and b < c`, so each comparison narrows its own left operand, and the
-// earlier operands that `is`, or `is` and `==`, chain to it are the same object, or equal to it.
+// `a < b < c` is `a < b and b < c`, so each comparison narrows its own operands, and the
+// earlier operands that `is`, or `is` and `==`, chain to a right operand are the same object as
+// it, or equal to it.
 testcase!(
-    test_chained_comparison_narrows_each_left_operand,
+    test_chained_comparison_narrows_operands_of_each_comparison,
     r#"
 from typing import Literal, assert_type
 def length(t: tuple[()] | tuple[int], n: Literal[0, 1]) -> None:
@@ -7390,7 +7789,7 @@ def length(t: tuple[()] | tuple[int], n: Literal[0, 1]) -> None:
         assert_type(n, Literal[1])
 def length_in_middle(t: tuple[()] | tuple[int] | tuple[int, int]) -> None:
     if 0 < len(t) <= 1:
-        assert_type(t, tuple[()] | tuple[int])
+        assert_type(t, tuple[int])
 def is_not(x: bool | None, y: Literal[True]) -> None:
     if x is not None is not y:  # E: Identity comparison `None is not True` is always True
         assert_type(x, bool)

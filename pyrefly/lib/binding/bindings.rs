@@ -565,6 +565,9 @@ pub(crate) struct Bindings {
     module_info: Module,
     parse_errors: ModuleDiagnostics,
     binding_errors: ModuleDiagnostics,
+    /// The unchecked code that the binder finds, as merged ranges. See
+    /// `BindingsBuilder::record_unchecked`.
+    unchecked: Arc<[TextRange]>,
     sys_info: SysInfo,
     table: BindingTable,
     reads: ReadTable,
@@ -609,6 +612,8 @@ pub(crate) struct Bindings {
     setattr_name_literals: Vec<(Identifier, TextRange)>,
     /// See `Bindings::linked_definitions`.
     linked_definitions: SmallMap<TextRange, TextRange>,
+    /// See `Bindings::imported_modules`.
+    imported_modules: Vec<(ModuleName, TextRange)>,
     /// See `Bindings::is_forward_ref`.
     forward_ref_ranges: SmallSet<TextRange>,
     /// Immutable module-wide wrapping uncertainty, read as a solver dependency by `inspect.unwrap`.
@@ -710,6 +715,8 @@ pub(crate) struct BindingsBuilder<'a> {
     /// Ranges of code that follows an exit taken only because of a test of the environment, e.g.
     /// the code after `if sys.version_info < (3, 13): return`. See `Bindings::in_inactive_code`.
     inactive_ranges: Vec<TextRange>,
+    /// Ranges of unchecked code. See `BindingsBuilder::record_unchecked`.
+    unchecked: Vec<TextRange>,
     pub(crate) lookup: &'a dyn LookupExport,
     pub(crate) sys_info: SysInfo,
     pub(crate) metadata: BindingsMetadata,
@@ -791,6 +798,8 @@ pub(crate) struct BindingsBuilder<'a> {
     pub(crate) setattr_name_literals: Option<Vec<(Identifier, TextRange)>>,
     /// See `Bindings::linked_definitions`; batch checking does not retain these links.
     linked_definitions: Option<SmallMap<TextRange, TextRange>>,
+    /// See `Bindings::imported_modules`; a check that keeps no reference index records none.
+    pub(crate) imported_modules: Option<Vec<(ModuleName, TextRange)>>,
     /// For each `@overload` in a chain, keyed by its name, the first declaration of each
     /// parameter name in the chain up to it. Filled only with `linked_definitions`.
     overload_chain_parameters: SmallMap<TextRange, SmallMap<Name, TextRange>>,
@@ -846,7 +855,7 @@ fn merge_ranges(mut ranges: Vec<TextRange>) -> Vec<TextRange> {
 }
 
 /// Whether `range` lies inside one of `ranges`, which must come from `merge_ranges`.
-fn ranges_contain(ranges: &[TextRange], range: TextRange) -> bool {
+pub(crate) fn ranges_contain(ranges: &[TextRange], range: TextRange) -> bool {
     let idx = ranges.partition_point(|r| r.start() <= range.start());
     idx > 0 && ranges[idx - 1].contains_range(range)
 }
@@ -883,6 +892,12 @@ impl Bindings {
 
     pub(crate) fn binding_errors(&self) -> &ModuleDiagnostics {
         &self.binding_errors
+    }
+
+    /// The unchecked code that the binder finds, as merged ranges. See
+    /// `BindingsBuilder::record_unchecked`.
+    pub(crate) fn unchecked(&self) -> &Arc<[TextRange]> {
+        &self.unchecked
     }
 
     pub(crate) fn sys_info(&self) -> &SysInfo {
@@ -993,9 +1008,17 @@ impl Bindings {
     /// declaration of that parameter in the chain; the parameters of the `__new__` and `__init__`
     /// in one class body, because a call to the class passes its arguments to both; and the name
     /// in a `global` or `nonlocal` statement and each assignment to it, linked to the captured
-    /// definition. Retained only for IDE operations.
+    /// definition. An import, such as `import foo`, can be such an assignment and such a definition,
+    /// at the range of its key. Retained only for IDE operations.
     pub(crate) fn linked_definitions(&self) -> &SmallMap<TextRange, TextRange> {
         &self.linked_definitions
+    }
+
+    /// The module that each `import` and `from` statement names, with the range of its dotted name
+    /// there, which in a relative import has only the last components of the module's name.
+    /// Retained only for the reference index.
+    pub(crate) fn imported_modules(&self) -> &[(ModuleName, TextRange)] {
+        &self.imported_modules
     }
 
     pub(crate) fn pytest_info(&self) -> Option<&PytestBindingInfo> {
@@ -1084,6 +1107,12 @@ impl Bindings {
         self.scope_table.enclosing_class_statement(range)
     }
 
+    /// The class that `class_def` defines, or `None` if the binder skipped the statement, as in the
+    /// suite of `if False:`.
+    pub(crate) fn class_of_statement(&self, class_def: &StmtClassDef) -> Option<Idx<KeyClass>> {
+        self.scope_table.class_at(class_def.range)
+    }
+
     /// Every scope of the module, for tests.
     #[cfg(test)]
     pub(crate) fn scope_table(&self) -> &ScopeTable {
@@ -1106,18 +1135,13 @@ impl Bindings {
             .then_some((scope.legacy_tparams, scope.parameters))
     }
 
-    /// The binding that the binding at `idx` forwards to, following forwards and narrows of
-    /// nothing, with its index.
+    /// The binding that the binding at `idx` starts from before narrowing, with its index.
     pub(crate) fn original_binding(&self, mut idx: Idx<Key>) -> Option<(Idx<Key>, &Binding)> {
         let mut gas = Gas::new(100);
         loop {
             let binding = self.get(idx);
-            let next = match binding {
-                Binding::Phi(JoinStyle::NarrowOf(next), ..) => *next,
-                binding => match binding.forward_target() {
-                    Some(next) => next,
-                    None => return Some((idx, binding)),
-                },
+            let Some(next) = binding.before_narrowing_step() else {
+                return Some((idx, binding));
             };
             if gas.stop() {
                 return None;
@@ -1434,7 +1458,7 @@ impl Bindings {
         error_style: ErrorStyle,
         enable_trace: bool,
         check_unannotated_defs: bool,
-        analyze_unannotated_for_ide: bool,
+        enable_index: bool,
         infer_return_types: InferReturnTypes,
         treat_all_caps_as_final: bool,
         infer_param_types_from_docstring: bool,
@@ -1466,6 +1490,7 @@ impl Bindings {
             docstring_type_ranges: Vec::new(),
             inexact_string_ranges: Vec::new(),
             inactive_ranges: Vec::new(),
+            unchecked: Vec::new(),
             lookup,
             sys_info,
             errors,
@@ -1487,7 +1512,7 @@ impl Bindings {
             },
             reads: ReadTable::default(),
             check_unannotated_defs,
-            analyze_unannotated_for_ide,
+            analyze_unannotated_for_ide: enable_index,
             infer_return_types,
             treat_all_caps_as_final,
             infer_param_types_from_docstring,
@@ -1515,6 +1540,7 @@ impl Bindings {
             next_lambda_param_id: 0,
             setattr_name_literals: enable_trace.then(Vec::new),
             linked_definitions: enable_trace.then(SmallMap::new),
+            imported_modules: enable_index.then(Vec::new),
             overload_chain_parameters: SmallMap::new(),
             constructor_parameters: SmallMap::new(),
             body_scopes: BodyScopes::default(),
@@ -1552,7 +1578,10 @@ impl Bindings {
         builder.inject_shadowed_implicit_builtins();
         builder.inject_nested_globals();
         builder.inject_globals();
-        builder.stmts(x.body, &NestingContext::toplevel());
+        match module_info.notebook() {
+            Some(notebook) => builder.notebook_cells(x.body, notebook.cell_offsets()),
+            None => builder.stmts(x.body, &NestingContext::toplevel()),
+        }
         assert_eq!(builder.scopes.loop_depth(), 0);
 
         // A loop-head phi used inside its loop stands for the read. For a class field
@@ -1688,6 +1717,7 @@ impl Bindings {
             module_info,
             parse_errors,
             binding_errors: ModuleDiagnostics::default(),
+            unchecked: merge_ranges(builder.unchecked).into(),
             sys_info: builder.sys_info,
             table: builder.table,
             reads: builder.reads,
@@ -1712,6 +1742,7 @@ impl Bindings {
             pytest_info: builder.pytest_info,
             setattr_name_literals: builder.setattr_name_literals.unwrap_or_default(),
             linked_definitions: builder.linked_definitions.unwrap_or_default(),
+            imported_modules: builder.imported_modules.unwrap_or_default(),
             lambda_yield_keys: builder.lambda_yield_keys,
             owned_lambda_params: builder.owned_lambda_params,
             lambda_parameter_derived: OnceLock::new(),
@@ -1899,6 +1930,19 @@ fn extract_new_defaults(stmt: &Stmt, name: &str) -> Option<Vec<Expr>> {
     }
 }
 
+/// Collect the starts of the names that the `global` and `nonlocal` statements in `body` declare,
+/// including those in nested suites but not those in nested functions and classes.
+fn collect_declarations(body: &[Stmt], starts: &mut SmallSet<TextSize>) {
+    for x in body {
+        match x {
+            Stmt::Global(x) => starts.extend(x.names.iter().map(|name| name.range.start())),
+            Stmt::Nonlocal(x) => starts.extend(x.names.iter().map(|name| name.range.start())),
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+            _ => x.recurse(&mut |x| collect_declarations(slice::from_ref(x), starts)),
+        }
+    }
+}
+
 /// A `yield` or `yield from` used as a whole statement, with or without a value.
 ///
 /// A dead region that begins with these is how a generator that never yields is written:
@@ -1996,12 +2040,6 @@ impl<'a> BindingsBuilder<'a> {
         self.table.insert(key, value)
     }
 
-    /// Like `insert_binding` but will overwrite any existing binding.
-    /// Should only be used in exceptional cases.
-    pub(crate) fn insert_binding_overwrite(&mut self, key: Key, value: Binding) -> Idx<Key> {
-        self.table.insert_overwrite(key, value)
-    }
-
     /// Insert a binding into the bindings table, given the `idx` of a key that we obtained previously.
     pub(crate) fn insert_binding_idx<K: Keyed>(&mut self, idx: Idx<K>, value: K::Value) -> Idx<K>
     where
@@ -2051,9 +2089,6 @@ impl<'a> BindingsBuilder<'a> {
             .push((range, yield_keys, yield_from_keys));
     }
 
-    /// Marks as used the imports whose submodules a used import of their module under another name
-    /// has: after `import a.b` and `import a as c`, a use of `c` uses `import a.b` too, which `c.b`
-    /// needs.
     /// Where `link`, the link of an import of `module` to the value of the name before it, leads
     /// past the imports of the same module in the same suite of an `if` on the environment (see
     /// `environment_suite`). Such an import adds nothing to the module that the later one binds the
@@ -2077,6 +2112,9 @@ impl<'a> BindingsBuilder<'a> {
         link
     }
 
+    /// Marks as used the imports whose submodules a used import of their module under another name
+    /// has: after `import a.b` and `import a as c`, a use of `c` uses `import a.b` too, which `c.b`
+    /// needs.
     fn mark_submodule_imports_used(&mut self) {
         let mut submodules = Vec::new();
         for range in self.scopes.used_module_imports() {
@@ -2492,26 +2530,49 @@ impl<'a> BindingsBuilder<'a> {
         Some(TextRange::new(first.range().start(), last.range().end()))
     }
 
-    pub(crate) fn report_unreachable_body(&self, body: &[Stmt]) {
+    pub(crate) fn report_unreachable_body(&mut self, body: &[Stmt]) {
         if let Some(range) = self.unreachable_body_range(body) {
-            self.error(
-                range,
-                ErrorKind::Unreachable,
-                "This code is unreachable".to_owned(),
-            );
+            self.record_unchecked(range);
+            self.label_unreachable(range);
         }
     }
 
     /// Report a body that the configuration rules out by a test of the environment. The body is
     /// not bound, so nothing in it is checked.
-    pub(crate) fn report_inactive_body(&self, body: &[Stmt]) {
+    pub(crate) fn report_inactive_body(&mut self, body: &[Stmt]) {
         if let Some(range) = self.unreachable_body_range(body) {
-            self.error(
-                range,
-                ErrorKind::InactiveCode,
-                "This code is inactive for the current type-checking configuration".to_owned(),
-            );
+            self.record_unchecked(range);
+            self.label_inactive(range);
         }
+    }
+
+    /// Record `range` as unchecked code: code that reports none of the errors that depend on it
+    /// running (see `depends_on_running` in `state::errors`). Unchecked code is reported with one
+    /// of two labels: unreachable code, which no configuration runs, and inactive code, which a
+    /// test of the environment rules out under the configuration being checked but which runs
+    /// under another. Some unchecked code has no label, such as the operands after one that
+    /// decides a boolean operation, which no other checker reports either.
+    pub(crate) fn record_unchecked(&mut self, range: TextRange) {
+        self.unchecked.push(range);
+    }
+
+    /// Label `range`, unchecked code that no configuration runs, as unreachable.
+    fn label_unreachable(&self, range: TextRange) {
+        self.error(
+            range,
+            ErrorKind::Unreachable,
+            "This code is unreachable".to_owned(),
+        );
+    }
+
+    /// Label `range`, unchecked code that a test of the environment rules out under the
+    /// configuration being checked, as inactive.
+    fn label_inactive(&self, range: TextRange) {
+        self.error(
+            range,
+            ErrorKind::InactiveCode,
+            "This code is inactive for the current type-checking configuration".to_owned(),
+        );
     }
 
     /// Skip a suite that the configuration rules out, without binding it. `unreachable` says
@@ -2534,12 +2595,55 @@ impl<'a> BindingsBuilder<'a> {
 
     /// Declare the names of every `global` and `nonlocal` statement in `body`, including those in
     /// nested suites but not those in nested functions and classes, which have scopes of their own.
+    ///
+    /// CPython also checks at compile time that no assignment in the scope comes before a
+    /// declaration. The flow has the assignments before the suite, and the suite's own definitions
+    /// have the ones in it.
     fn declare_skipped_captures(&mut self, body: &[Stmt]) {
+        let mut declarations = SmallSet::new();
+        collect_declarations(body, &mut declarations);
+        if declarations.is_empty() {
+            return;
+        }
+        let definitions = Definitions::new(
+            body,
+            self.module_info.name(),
+            self.module_info.path().is_init(),
+            self.scopes.in_module_scope(),
+            self.sys_info.dupe(),
+        )
+        .definitions;
+        // The first site of a name assigns it unless it is a declaration.
+        let assigned_at = |name: &Name| {
+            definitions
+                .get(name)
+                .map(|definition| definition.first_range.start())
+                .filter(|start| !declarations.contains(start))
+        };
+        self.declare_skipped_captures_in(body, &assigned_at);
+    }
+
+    fn declare_skipped_captures_in(
+        &mut self,
+        body: &[Stmt],
+        assigned_at: &impl Fn(&Name) -> Option<TextSize>,
+    ) {
+        let declare = |this: &mut Self, name: &Identifier, kind: MutableCaptureKind| {
+            if assigned_at(&name.id).is_some_and(|start| start < name.range.start()) {
+                let error = match kind {
+                    MutableCaptureKind::Global => MutableCaptureError::AssignedBeforeGlobal,
+                    MutableCaptureKind::Nonlocal => MutableCaptureError::AssignedBeforeNonlocal,
+                };
+                this.compile_time_error(name.range, ErrorKind::UnknownName, error.message(name));
+            } else {
+                this.declare_mutable_capture(name, kind);
+            }
+        };
         for x in body {
             match x {
                 Stmt::Global(x) => {
                     for name in &x.names {
-                        self.declare_mutable_capture(name, MutableCaptureKind::Global);
+                        declare(self, name, MutableCaptureKind::Global);
                     }
                 }
                 // At module scope, `nonlocal` is a syntax error, which the syntax check reports
@@ -2548,12 +2652,51 @@ impl<'a> BindingsBuilder<'a> {
                 Stmt::Nonlocal(_) if self.scopes.in_module_scope() => {}
                 Stmt::Nonlocal(x) => {
                     for name in &x.names {
-                        self.declare_mutable_capture(name, MutableCaptureKind::Nonlocal);
+                        declare(self, name, MutableCaptureKind::Nonlocal);
                     }
                 }
                 Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
-                _ => x.recurse(&mut |x| self.declare_skipped_captures(slice::from_ref(x))),
+                _ => x.recurse(&mut |x| {
+                    self.declare_skipped_captures_in(slice::from_ref(x), assigned_at)
+                }),
             }
+        }
+    }
+
+    /// Bind the statements of a notebook, whose cells start at `cell_offsets`. A cell can run
+    /// without the cells before it, so each one is a suite of its own: an exit in one ends the flow
+    /// only to the end of the cell.
+    fn notebook_cells(&mut self, body: ThinVec<Stmt>, cell_offsets: &[TextSize]) {
+        let mut cells: Vec<ThinVec<Stmt>> = Vec::new();
+        let mut next_cell = 1;
+        for x in body {
+            let starts_cell = cell_offsets
+                .get(next_cell..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|start| **start <= x.range().start())
+                .count();
+            // An assignment to the `__defaults__` of a named tuple is bound together with the
+            // definition right before it, so it stays in that cell.
+            let sets_defaults_of_last = if let Some(Stmt::Assign(last)) =
+                cells.last().and_then(|cell| cell.last())
+                && let [Expr::Name(name)] = last.targets.as_slice()
+            {
+                extract_new_defaults(&x, &name.id).is_some()
+            } else {
+                false
+            };
+            if cells.is_empty() || (starts_cell > 0 && !sets_defaults_of_last) {
+                next_cell += starts_cell;
+                cells.push(ThinVec::new());
+            }
+            cells.last_mut().expect("a cell was just started").push(x);
+        }
+        for (i, cell) in cells.into_iter().enumerate() {
+            if i > 0 {
+                self.scopes.start_notebook_cell();
+            }
+            self.stmts(cell, &NestingContext::toplevel());
         }
     }
 
@@ -2721,11 +2864,8 @@ impl<'a> BindingsBuilder<'a> {
             );
         }
         if let (Some(start), Some(end)) = (certain_start, suite_end) {
-            self.error(
-                TextRange::new(start, end),
-                ErrorKind::Unreachable,
-                "This code is unreachable".to_owned(),
-            );
+            self.record_unchecked(TextRange::new(start, end));
+            self.label_unreachable(TextRange::new(start, end));
         }
         if certain_start.is_some() {
             self.in_unreachable_suite = false;
@@ -2954,6 +3094,15 @@ impl<'a> BindingsBuilder<'a> {
         self.errors.error_builder(range, kind, msg).emit();
     }
 
+    /// Report an error that does not depend on the code running, such as one that CPython reports
+    /// at compile time, so that unchecked code reports it too.
+    pub(crate) fn compile_time_error(&self, range: TextRange, kind: ErrorKind, msg: String) {
+        self.errors
+            .error_builder(range, kind, msg)
+            .regardless_of_reachability()
+            .emit();
+    }
+
     /// Report an error with a detail that costs something
     /// to work out. Modules loaded below `Require::Errors` discard everything
     /// they collect, so for them the detail is never computed at all.
@@ -3001,7 +3150,16 @@ impl<'a> BindingsBuilder<'a> {
                 let should_suppress =
                     matches!(kind, MutableCaptureKind::Nonlocal) && in_module_scope;
                 if !should_suppress {
-                    self.error(name.range, ErrorKind::UnknownName, error.message(name));
+                    let msg = error.message(name);
+                    // CPython checks a declaration at compile time, wherever it is, but a `global`
+                    // declaration needs no binding there.
+                    if matches!(kind, MutableCaptureKind::Global)
+                        && matches!(error, MutableCaptureError::NotFound)
+                    {
+                        self.error(name.range, ErrorKind::UnknownName, msg);
+                    } else {
+                        self.compile_time_error(name.range, ErrorKind::UnknownName, msg);
+                    }
                 }
                 Binding::Any(AnyStyle::Error)
             }
@@ -3934,8 +4092,9 @@ impl<'a> BindingsBuilder<'a> {
             self.environment_definitions.insert(idx, suite);
         }
         if self.linked_definitions.is_some()
-            && let Key::Definition(definition) = self.table.get::<Key>().0.idx_to_key(idx)
-            && let Some(captured) = self.link_captured_definition(definition.range(), name)
+            && let key @ (Key::Definition(_) | Key::Import(_)) =
+                self.table.get::<Key>().0.idx_to_key(idx)
+            && let Some(captured) = self.link_captured_definition(key.range(), name)
             && let Some(captured_idx) = self
                 .table
                 .get::<Key>()
@@ -4114,9 +4273,10 @@ impl<'a> BindingsBuilder<'a> {
         owner_name: TextRange,
         display_owner: Option<Name>,
     ) {
-        for (index, x) in x.type_params.iter_mut().enumerate() {
-            let name = x.name().clone();
-
+        // Python evaluates bounds, constraints and defaults lazily, so each can name every type
+        // parameter in the list, whatever their order.
+        for (index, param) in x.type_params.iter().enumerate() {
+            let name = param.name();
             // Check for shadowing of type parameters in enclosing Annotation scopes
             if self
                 .scopes
@@ -4131,7 +4291,19 @@ impl<'a> BindingsBuilder<'a> {
                     ),
                 );
             }
-
+            self.scopes.register_variable(name);
+            // A duplicate name is a syntax error, and means the first parameter of that name.
+            if !x.type_params[..index]
+                .iter()
+                .any(|x| x.name().id == name.id)
+            {
+                self.scopes.add_name_to_current_static(name);
+                let idx = self.idx_for_promise(Key::Definition(ShortIdentifier::new(name)));
+                self.bind_name(&name.id, idx, FlowStyle::Other);
+            }
+        }
+        for (index, x) in x.type_params.iter_mut().enumerate() {
+            let name = x.name().clone();
             let mut default = None;
             let mut bound = None;
             let mut constraints = None;
@@ -4203,7 +4375,6 @@ impl<'a> BindingsBuilder<'a> {
                     QuantifiedKind::TypeVarTuple
                 }
             };
-            self.scopes.add_name_to_current_static(&name);
             // The bound and the default each get their own key, so that building this
             // parameter does not evaluate either of them. A parameter with neither allocates
             // no key at all, which is the common case.
@@ -4258,15 +4429,14 @@ impl<'a> BindingsBuilder<'a> {
                 anchor,
                 QuantifiedOrigin::Pep695(decl),
             );
-            self.bind_definition(
-                &name,
+            self.insert_binding(
+                Key::Definition(ShortIdentifier::new(&name)),
                 Binding::TypeParameter(Box::new(TypeParameter {
                     name: name.id.clone(),
                     identity,
                     kind,
                     owner: display_owner.clone(),
                 })),
-                FlowStyle::Other,
             );
         }
     }

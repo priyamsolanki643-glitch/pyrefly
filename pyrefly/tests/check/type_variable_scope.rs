@@ -319,6 +319,19 @@ x: list[T]  # E: Type variable `T` is not in scope
     "#,
 );
 
+testcase!(
+    test_out_of_scope_param_spec_in_callable,
+    r#"
+from typing import Callable, ParamSpec, reveal_type
+P = ParamSpec("P")
+class A:
+    def __init__(self) -> None:
+        self.f: Callable[P, int]  # E: Type variable `P` is not in scope
+def g(a: A) -> None:
+    reveal_type(a.f)  # E: revealed type: (ParamSpec(Unknown)) -> int
+    "#,
+);
+
 // Because the scoped versions of legacy tparams are a static-only concept
 // but scope is well-defined runtime concept, we wind up with weird edge cases
 // where Pyrefly's scope can do the wrong thing.
@@ -741,6 +754,36 @@ class A[T]:
     "#,
 );
 
+// Python evaluates bounds, constraints and defaults lazily, so they can name any type parameter of
+// their list. The typing spec allows only a default to name another, which must come before it.
+testcase!(
+    test_type_parameters_are_in_scope_in_their_own_list,
+    r#"
+from typing import Callable
+
+class Cmp[T]: ...
+
+def itself[T: Cmp[T]](x: T) -> T: ...  # E: Type variable bounds and constraints must be concrete
+def later[T: list[U], U](x: T, y: U) -> T: ...  # E: Type variable bounds and constraints must be concrete
+def quoted[T: "list[U]", U](x: T, y: U) -> T: ...  # E: Type variable bounds and constraints must be concrete
+def constraint[T: (list[U], int), U](x: T, y: U) -> T: ...  # E: Type variable bounds and constraints must be concrete
+def param_spec[T: Callable[P, int], **P](x: T, *args: P.args, **kwargs: P.kwargs) -> T: ...  # E: Type variable bounds and constraints must be concrete
+def later_default[T = list[U], U = int](x: T, y: U) -> T: ...  # E: Default of type parameter `T` refers to out-of-scope type parameter `U`
+def own_default[T = list[T]](x: T) -> T: ...  # E: Default of type parameter `T` refers to out-of-scope type parameter `T`
+
+type A[T: list[U], U] = tuple[T, U]  # E: Type variable bounds and constraints must be concrete
+    "#,
+);
+
+testcase!(
+    test_type_parameter_hides_outer_name_in_earlier_bound,
+    r#"
+class U: ...
+
+class C[T: list[U], U]: ...  # E: Type variable bounds and constraints must be concrete
+    "#,
+);
+
 // https://github.com/pyrefly-org/pyrefly/issues/6016
 testcase!(
     test_outer_class_scoped_tparam_in_nested_class_method,
@@ -981,4 +1024,62 @@ class C(Generic[T]):
 def g(c: C[int]):
     assert_type(c.get(), int)
     "#,
+);
+
+// `outer(vs)` is `inner` of another call, whose `T` is the `V` of this one.
+testcase!(
+    test_nested_function_does_not_capture_type_parameter,
+    r#"
+def outer[T](items: list[T]):
+    def inner[V](v: V, s: T, stop: bool) -> V:
+        vs: list[V] = [v]
+        x: V = outer(vs)(v, v, True)
+        y: int = outer(vs)(1, v, True)
+        outer(vs)(1, 2, True)  # E: `Literal[2]` is not assignable to parameter `s` with type `V`
+        items.append(s)
+        return vs[-1]
+    return inner
+"#,
+);
+
+testcase!(
+    test_recursive_method_does_not_capture_type_argument,
+    r#"
+from typing import Callable, assert_type
+
+class Box[T]:
+    def __init__(self, x: T) -> None:
+        self.x = x
+
+    def map[U](self, f: Callable[[T], U]) -> "Box[U]":
+        assert_type(self.map(f).map(str), Box[str])
+        return Box(f(self.x))
+
+    def two[U](self, x: T, y: U) -> tuple[T, U]:
+        assert_type(Box(y).two(y, 1), tuple[U, int])
+        return (x, y)
+"#,
+);
+
+testcase!(
+    test_method_does_not_capture_type_argument_of_receiver,
+    r#"
+from typing import Self, assert_type
+
+class A[T]:
+    def m[U](self, x: U, y: T) -> tuple[U, T]:
+        assert_type(A[U]().m("a", x), tuple[str, U])
+        assert_type(A[list[U]]().m(y, [x]), tuple[T, list[U]])
+        A[U]().m("a", 1)  # E: `Literal[1]` is not assignable to parameter `y` with type `U`
+        return (x, y)
+
+    def me[U](self, x: U) -> tuple[Self, U]:
+        assert_type(A[U]().me(1), tuple[A[U], int])
+        return (self, x)
+
+    def two[U, V](self, x: U, y: V) -> tuple[T, U, V]:
+        assert_type(A[tuple[V, U]]().two(1, ""), tuple[tuple[V, U], int, str])
+        assert_type(A[V]().two(x, 1), tuple[V, U, int])
+        raise
+"#,
 );

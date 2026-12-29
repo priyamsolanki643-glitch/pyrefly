@@ -1120,23 +1120,7 @@ assert_type(Owner().number, int)
 );
 
 testcase!(
-    test_callable_gradual_keyword_tail_control,
-    r#"
-from typing import Any, Protocol
-
-class Constructor(Protocol):
-    def __call__(self, name: str, bases: tuple[type[Any], ...], namespace: dict[str, Any], /, **kwargs: Any) -> None: ...
-
-def wrapper(self: Any, *args: Any, **kwargs: Any) -> None:
-    pass
-
-constructor: Constructor = wrapper
-"#,
-);
-
-testcase!(
-    test_callable_gradual_keyword_tail_strict_control,
-    TestEnv::new().enable_strict_callable_subtyping(),
+    test_callable_gradual_keyword_tail_retains_prefix,
     r#"
 from typing import Any, Protocol
 
@@ -1164,7 +1148,7 @@ def wrapper(self: Any, *args: Any, **kwargs: Any) -> None:
 
 constructor: Constructor = wrapper
 
-# Strict mode still validates the retained prefix and its required argument count.
+# A gradual tail does not erase required parameters or the fixed prefix.
 class Empty(Protocol):
     def __call__(self) -> None: ...
 
@@ -1382,9 +1366,7 @@ assert_type(g(x="s"), int | str)
 
 testcase!(
     test_overlapping_overload_declared_any_keyword_tail,
-    TestEnv::new()
-        .enable_strict_callable_subtyping()
-        .enable_overlapping_overload_error(),
+    TestEnv::new().enable_overlapping_overload_error(),
     r#"
 from typing import Any, Protocol, TypedDict, Unpack, assert_type, overload
 
@@ -4127,12 +4109,13 @@ class C[T]:
     def f(self, x: int | str) -> int | str: ...
 
 def test(b: B, c: C[str], d: C[bytes]):
-    # No overload accepts `b`, so it is reported once, and the arguments are still matched.
-    assert_type(b.meth(1), int)  # E: Argument `B` is not assignable to parameter `self` with type `A` in function `A.meth`
-    b.meth(1.5)  # E: Argument `B` is not assignable to parameter `self`  # E: No matching overload found for function `A.meth` called with arguments: (float)
+    # No overload accepts `b`, so only that is reported. The arguments still choose the result.
+    assert_type(b.meth(1), int)  # E: No matching overload found for function `A.meth` with receiver `B`
+    b.meth(1.5)  # E: No matching overload found for function `A.meth` with receiver `B`
+    b.meth(lambda: undefined)  # E: with receiver `B`  # E: Could not find name `undefined`
     # Only the overload whose `self` accepts `c` is matched.
     c.f(1)  # E: Argument `Literal[1]` is not assignable to parameter `x` with type `str`
-    d.f(1)  # E: Argument `C[bytes]` is not assignable to parameter `self` with type `C[int]`
+    d.f(1)  # E: No matching overload found for function `C.f` with receiver `C[bytes]`
     "#,
 );
 

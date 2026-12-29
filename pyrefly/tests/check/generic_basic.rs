@@ -58,6 +58,27 @@ def test2[T: A](cls: type[T]) -> T:
 "#,
 );
 
+// Calling `type[T]` returns `T`, so an element type inferred from the call is `T`, not its bound.
+testcase!(
+    test_tyvar_constructor_infers_element_type,
+    r#"
+from typing import assert_type
+class A: pass
+def test_append[T: A](cls: type[T]) -> list[T]:
+    xs = []
+    xs.append(cls())
+    assert_type(xs, list[T])
+    return xs
+def test_set_item[T: A](cls: type[T]) -> dict[str, T]:
+    d = {}
+    d["a"] = cls()
+    assert_type(d, dict[str, T])
+    return d
+def test_bound_determines_element_type[T: list[int]](cls: type[T], empty: bool) -> None:
+    assert_type([] if empty else cls(), list[int] | T)
+"#,
+);
+
 testcase!(
     bug = "When determining callable for type[T] where T is a constrained TypeVar, we should take intersection of constructor of all constraints",
     test_constrained_typevar_constructor,
@@ -1282,6 +1303,20 @@ from typing import assert_type
 class A[T]: ...
 def f(a: A[int]):
     assert_type(type(a)(), A[int])
+"#,
+);
+
+testcase!(
+    test_type_of_type_var,
+    r#"
+from typing import assert_type, reveal_type
+class A: ...
+def f[T](x: T, y: T | None) -> None:
+    reveal_type(type(x))  # E: revealed type: type[T]
+    assert_type(type(x)(), T)
+    reveal_type(type(y))  # E: revealed type: type[NoneType] | type[T]
+def g[T: A](x: T) -> None:
+    reveal_type(type(x))  # E: revealed type: type[T]
 "#,
 );
 
