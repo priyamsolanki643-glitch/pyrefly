@@ -78,7 +78,7 @@ from django.db import models
 class Author(models.Model): ...
 
 class Book(models.Model):
-    authors = models.ManyToManyField(Author)
+    authors = models.ManyToManyField(Author, related_name="books")
 
 row = Book.authors.through.objects.get()
 assert_type(row.book, Book)
@@ -86,6 +86,7 @@ assert_type(row.book_id, int)
 assert_type(row.author, Author)
 assert_type(row.author_id, int)
 assert_type(row.id, int)
+assert_type(row.pk, int)
 row.bok_id  # E: Object of class `Model` has no attribute `bok_id`
 
 instance_row = Book().authors.through.objects.get()
